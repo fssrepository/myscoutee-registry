@@ -18,7 +18,7 @@ protocol—not use MyScoutee.
 | MCP User Guide | 1.0.0 | MyScoutee MCP / client 1.6.0 · MSC-119 | [PDF](https://raw.githubusercontent.com/fssrepository/myscoutee/master/guides/manuals/MyScoutee_MCP_User_Guide_v1.0.0_EN.pdf) |
 
 The Registry source/container release is
-[**1.3.0**](https://github.com/fssrepository/myscoutee-registry/releases/tag/v1.3.0).
+[**1.3.0**](https://github.com/users/fssrepository/packages/container/myscoutee-registry/1304038403).
 The Registry manuals retain their own document versions. The MCP User Guide
 covers the MyScoutee application's AI connections and operator statistics;
 its software scope is separate from the Registry protocol.
