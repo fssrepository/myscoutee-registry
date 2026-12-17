@@ -22,8 +22,8 @@ if ! command -v go >/dev/null 2>&1; then
   echo "Go 1.26 or newer is required." >&2
   exit 1
 fi
-if [[ ! -x "$rail_backend_root/server/gradlew" ]]; then
-  echo "MyScoutee backend Gradle wrapper not found at $rail_backend_root/server/gradlew" >&2
+if [[ ! -x "$rail_backend_root/server/app/java/gradlew" ]]; then
+  echo "MyScoutee backend Gradle wrapper not found at $rail_backend_root/server/app/java/gradlew" >&2
   echo "Set MYSCOUTEE_BACKEND_ROOT to the backend repository root." >&2
   exit 1
 fi
@@ -35,11 +35,11 @@ rail_binary="$rail_tmp_dir/myscoutee-registry"
 )
 
 (
-  cd -- "$rail_backend_root/server"
+  cd -- "$rail_backend_root/server/app/java"
   REGISTRY_E2E_BINARY="$rail_binary" \
   REGISTRY_E2E_SCOPE="$rail_scope" \
     ./gradlew --no-daemon --rerun-tasks \
-      :projects:profile:test \
+      :qualificationTest \
       --tests \
-      'com.raxim.myscoutee.profile.service.operator.OperatorGoRegistryRailQualificationTest'
+      'com.raxim.myscoutee.domain.operator.service.OperatorGoRegistryRailQualificationTest'
 )

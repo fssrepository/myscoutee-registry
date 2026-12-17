@@ -43,6 +43,7 @@ jobs:
           printf 'RELEASE_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
           docker build --build-arg "MYSCOUTEE_VERSION=$version" --label "org.opencontainers.image.version=$version" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" .
+      - uses: fssrepository/myscoutee-ci/.github/actions/ghcr@0f6ecd6dcd11a786691ba5305d6ef76d8d0c68b1
       - name: Publish and verify image
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
@@ -50,7 +51,6 @@ jobs:
         run: |
           set -euo pipefail
           : "${GHCR_TOKEN:?Set GHCR_TOKEN in the ghcr-publish environment}"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_REPOSITORY_OWNER" --password-stdin
           built_id="$(docker image inspect --format '{{.Id}}' "$RELEASE_IMAGE")"
           docker push "$RELEASE_IMAGE" || { sleep 8 && docker push "$RELEASE_IMAGE"; }
           docker pull "$RELEASE_IMAGE"
