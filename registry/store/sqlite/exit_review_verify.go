@@ -6,15 +6,10 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
-	"regexp"
 	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
-)
-
-var exitReviewVerifierReasonPattern = regexp.MustCompile(
-	`^[a-z][a-z0-9-]{2,63}$`,
 )
 
 func (sqliteStore *Store) VerifyExitReviews(
@@ -111,8 +106,8 @@ func (sqliteStore *Store) VerifyExitReviews(
 			!protocol.IsDigest(event.PayloadHash) ||
 			!protocol.IsDigest(event.EventHash) ||
 			!validExitReviewVerifierActor(event.ActorRole, event.ActorID) ||
-			!validRegistryCaseText(event.Reference, 240) ||
-			!validRegistryCaseToken(event.IdempotencyKey) {
+			!validAuditText(event.Reference, 240) ||
+			!validAuditToken(event.IdempotencyKey) {
 			return inconsistentMessage(
 				"exit review event %d has invalid immutable fields",
 				event.EventIndex,
@@ -330,23 +325,7 @@ func validExitReviewVerifierActor(role, actorID string) bool {
 		role != protocol.ExitReviewActorAuditor {
 		return false
 	}
-	if len(actorID) < 1 || len(actorID) > 120 {
-		return false
-	}
-	for index, character := range []byte(actorID) {
-		valid := (character >= 'A' && character <= 'Z') ||
-			(character >= 'a' && character <= 'z') ||
-			(character >= '0' && character <= '9') ||
-			(index > 0 && (character == '.' ||
-				character == '_' ||
-				character == ':' ||
-				character == '/' ||
-				character == '-'))
-		if !valid {
-			return false
-		}
-	}
-	return true
+	return protocol.IsExitPartyID(actorID)
 }
 
 func validExitReviewVerifierSemantics(
@@ -373,19 +352,19 @@ func validExitReviewVerifierSemantics(
 			(currentStatus == protocol.ExitReviewStatusPending ||
 				currentStatus == protocol.ExitReviewStatusDisputed) &&
 			event.ResultingStatus == protocol.ExitReviewStatusRejected &&
-			exitReviewVerifierReasonPattern.MatchString(event.ReasonCode)
+			protocol.IsOperatorClaimReviewReasonCode(event.ReasonCode)
 	case protocol.ExitReviewActionDispute:
 		return freezeSeen &&
 			(currentStatus == protocol.ExitReviewStatusEligible ||
 				currentStatus == protocol.ExitReviewStatusRejected) &&
 			event.ResultingStatus == protocol.ExitReviewStatusDisputed &&
-			exitReviewVerifierReasonPattern.MatchString(event.ReasonCode)
+			protocol.IsOperatorClaimReviewReasonCode(event.ReasonCode)
 	case protocol.ExitReviewActionWithdraw:
 		return freezeSeen &&
 			currentStatus != "" &&
 			currentStatus != protocol.ExitReviewStatusWithdrawn &&
 			event.ResultingStatus == protocol.ExitReviewStatusWithdrawn &&
-			exitReviewVerifierReasonPattern.MatchString(event.ReasonCode)
+			protocol.IsOperatorClaimReviewReasonCode(event.ReasonCode)
 	default:
 		return false
 	}

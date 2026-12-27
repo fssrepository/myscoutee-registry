@@ -242,10 +242,8 @@ func validExitAllocationRecordMetadata(
 		record.RegistryKeyID != registryKeyID ||
 		record.RegistryScope != registryScope ||
 		!validPersistedTimestamp(record.CreatedAt) ||
-		record.ContractReference == "" ||
-		len(record.ContractReference) > 240 ||
-		protocol.HasCanonicalLineBreak(record.ContractReference) ||
-		!validExitAllocationBeneficiaryID(record.BeneficiaryID) {
+		!validAuditText(record.ContractReference, 240) ||
+		!protocol.IsExitPartyID(record.BeneficiaryID) {
 		return false
 	}
 	switch record.DecisionMode {
@@ -265,27 +263,6 @@ func validExitAllocationRecordMetadata(
 	default:
 		return false
 	}
-}
-
-func validExitAllocationBeneficiaryID(value string) bool {
-	if len(value) < 1 || len(value) > 120 ||
-		protocol.HasCanonicalLineBreak(value) {
-		return false
-	}
-	for _, character := range value {
-		if (character >= 'a' && character <= 'z') ||
-			(character >= 'A' && character <= 'Z') ||
-			(character >= '0' && character <= '9') ||
-			character == '.' ||
-			character == '_' ||
-			character == ':' ||
-			character == '/' ||
-			character == '-' {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func validExitAllocationConservation(
@@ -553,9 +530,9 @@ func verifiedExitAllocationEvents(
 			(expectedIndex > 1 &&
 				acceptedAt.Before(previousAcceptedAt)) ||
 			seenIdempotency[event.IdempotencyKey] ||
-			!validExitAllocationBeneficiaryID(event.ActorID) ||
-			!validExitAllocationAuditText(event.Reference, 240) ||
-			!validExitAllocationIdempotency(event.IdempotencyKey) {
+			!protocol.IsExitPartyID(event.ActorID) ||
+			!validAuditText(event.Reference, 240) ||
+			!validAuditToken(event.IdempotencyKey) {
 			return nil, inconsistentMessage(
 				"final exit allocation event %d has invalid metadata or ordering",
 				event.EventIndex,
@@ -648,24 +625,6 @@ func verifiedExitAllocationEvents(
 		}
 	}
 	return states, nil
-}
-
-func validExitAllocationAuditText(value string, maximum int) bool {
-	return value != "" &&
-		len(value) <= maximum &&
-		!protocol.HasCanonicalLineBreak(value)
-}
-
-func validExitAllocationIdempotency(value string) bool {
-	if len(value) < 8 || len(value) > 128 {
-		return false
-	}
-	for _, character := range []byte(value) {
-		if character < 0x21 || character > 0x7e {
-			return false
-		}
-	}
-	return true
 }
 
 func verifyExitAllocationStateRows(

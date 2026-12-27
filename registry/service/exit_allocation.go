@@ -23,9 +23,6 @@ var (
 	exitAllocationEventIDPattern = regexp.MustCompile(
 		`^xae_[0-9a-f]{32}$`,
 	)
-	exitAllocationPartyIDPattern = regexp.MustCompile(
-		`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$`,
-	)
 )
 
 type ExitAllocationCreate struct {
@@ -95,7 +92,7 @@ func (registry *Service) CreateExitAllocation(
 					"ownership transfer fields must be empty for no-transfer",
 				)
 		}
-		if !exitAllocationPartyIDPattern.MatchString(input.BeneficiaryID) {
+		if !protocol.IsExitPartyID(input.BeneficiaryID) {
 			return protocol.ExitAllocationMutationResult{},
 				fmt.Errorf("beneficiary_id is malformed")
 		}
@@ -126,7 +123,7 @@ func (registry *Service) CreateExitAllocation(
 				"evidence_hash must be a canonical lowercase SHA-256 digest",
 			)
 	}
-	if !exitAllocationPartyIDPattern.MatchString(input.AllocatorID) {
+	if !protocol.IsExitPartyID(input.AllocatorID) {
 		return protocol.ExitAllocationMutationResult{},
 			fmt.Errorf("allocator_id is malformed")
 	}
@@ -196,7 +193,7 @@ func (registry *Service) VerifyExitAllocation(
 		return protocol.ExitAllocationMutationResult{},
 			fmt.Errorf("allocation_id is malformed")
 	}
-	if !exitAllocationPartyIDPattern.MatchString(input.VerifierID) {
+	if !protocol.IsExitPartyID(input.VerifierID) {
 		return protocol.ExitAllocationMutationResult{},
 			fmt.Errorf("verifier_id is malformed")
 	}

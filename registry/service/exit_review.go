@@ -21,10 +21,6 @@ const (
 var (
 	exitReviewIDPattern      = regexp.MustCompile(`^exr_[0-9a-f]{32}$`)
 	exitReviewEventIDPattern = regexp.MustCompile(`^exe_[0-9a-f]{32}$`)
-	exitReviewActorPattern   = regexp.MustCompile(
-		`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$`,
-	)
-	exitReviewReasonPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{2,63}$`)
 )
 
 type ExitReviewFreeze struct {
@@ -164,7 +160,7 @@ func (registry *Service) DecideExitReview(
 	case protocol.ExitReviewActionReject:
 		action = protocol.ExitReviewActionReject
 		status = protocol.ExitReviewStatusRejected
-		if !exitReviewReasonPattern.MatchString(input.ReasonCode) {
+		if !protocol.IsOperatorClaimReviewReasonCode(input.ReasonCode) {
 			return protocol.ExitReviewMutationResult{},
 				fmt.Errorf("reason_code must be a 3-64 character lowercase token for reject")
 		}
@@ -193,7 +189,7 @@ func (registry *Service) DisputeExitReview(
 	ctx context.Context,
 	input ExitReviewStateChange,
 ) (protocol.ExitReviewMutationResult, error) {
-	if !exitReviewReasonPattern.MatchString(input.ReasonCode) {
+	if !protocol.IsOperatorClaimReviewReasonCode(input.ReasonCode) {
 		return protocol.ExitReviewMutationResult{},
 			fmt.Errorf("reason_code must be a 3-64 character lowercase token")
 	}
@@ -209,7 +205,7 @@ func (registry *Service) WithdrawExitReview(
 	ctx context.Context,
 	input ExitReviewStateChange,
 ) (protocol.ExitReviewMutationResult, error) {
-	if !exitReviewReasonPattern.MatchString(input.ReasonCode) {
+	if !protocol.IsOperatorClaimReviewReasonCode(input.ReasonCode) {
 		return protocol.ExitReviewMutationResult{},
 			fmt.Errorf("reason_code must be a 3-64 character lowercase token")
 	}
@@ -406,7 +402,7 @@ func validateExitReviewActorFields(
 		actorRole != protocol.ExitReviewActorAuditor {
 		return "", fmt.Errorf("actor_role must be buyer or auditor")
 	}
-	if !exitReviewActorPattern.MatchString(actorID) {
+	if !protocol.IsExitPartyID(actorID) {
 		return "", fmt.Errorf("actor_id is malformed")
 	}
 	if err := validateClaimText("reference", reference, 240); err != nil {

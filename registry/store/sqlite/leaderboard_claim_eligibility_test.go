@@ -372,7 +372,7 @@ func insertLeaderboardClaimState(
 	claimState string,
 ) {
 	t.Helper()
-	auditHash := "sha256:leaderboard-" + actionID
+	auditHash := protocol.Digest([]byte("leaderboard-" + actionID))
 	insertPreStateOperatorEvent(
 		t,
 		registryStore.db,
@@ -488,7 +488,7 @@ func insertLeaderboardPendingStatus(
 		) VALUES (?, ?, 1, ?, ?, ?, 'pending-review', ?, '', 0, ?, '', ?, ?)`,
 		deploymentID,
 		actionID,
-		"sha256:leaderboard-"+actionID,
+		protocol.Digest([]byte("leaderboard-"+actionID)),
 		groupID,
 		"Pending Cooperative",
 		"2026-07-28T00:00:01Z",

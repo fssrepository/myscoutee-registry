@@ -399,18 +399,7 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 				)
 			}
 		}
-		validReason := (event.Action ==
-			protocol.OwnershipTransferActionReject ||
-			event.Action == protocol.OwnershipTransferActionCancel) ==
-			protocol.IsOperatorClaimReviewReasonCode(event.ReasonCode)
-		if !validReason ||
-			event.ActorID == "" ||
-			len(event.ActorID) > 120 ||
-			event.Reference == "" ||
-			len(event.Reference) > 240 ||
-			protocol.HasCanonicalLineBreak(event.ActorID) ||
-			protocol.HasCanonicalLineBreak(event.Reference) ||
-			event.IdempotencyKey == "" {
+		if !validOwnershipTransferAuditFields(event) {
 			return nil, nil, nil, inconsistentMessage(
 				"ownership transfer event %d has invalid audit fields",
 				event.EventIndex,
@@ -691,4 +680,20 @@ func verifyNoConflictingActiveOwnershipTransfers(
 		}
 	}
 	return nil
+}
+
+func validOwnershipTransferAuditFields(event store.OwnershipTransferEvent) bool {
+	if !protocol.IsExitPartyID(event.ActorID) ||
+		!validAuditText(event.Reference, 240) ||
+		!validAuditToken(event.IdempotencyKey) {
+		return false
+	}
+	switch event.Action {
+	case protocol.OwnershipTransferActionReject, protocol.OwnershipTransferActionCancel:
+		return protocol.IsOperatorClaimReviewReasonCode(event.ReasonCode)
+	case protocol.OwnershipTransferActionPrepare, protocol.OwnershipTransferActionApprove, protocol.OwnershipTransferActionComplete:
+		return event.ReasonCode == ""
+	default:
+		return false
+	}
 }

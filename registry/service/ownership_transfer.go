@@ -23,12 +23,6 @@ var (
 	ownershipTransferEventIDPattern = regexp.MustCompile(
 		`^ote_[0-9a-f]{32}$`,
 	)
-	ownershipTransferActorPattern = regexp.MustCompile(
-		`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$`,
-	)
-	ownershipTransferReasonPattern = regexp.MustCompile(
-		`^[a-z][a-z0-9-]{2,63}$`,
-	)
 )
 
 type OwnershipTransferPrepare struct {
@@ -179,7 +173,7 @@ func (registry *Service) DecideOwnershipTransfer(
 	case protocol.OwnershipTransferActionReject:
 		action = protocol.OwnershipTransferActionReject
 		status = protocol.OwnershipTransferStatusRejected
-		if !ownershipTransferReasonPattern.MatchString(input.ReasonCode) {
+		if !protocol.IsOperatorClaimReviewReasonCode(input.ReasonCode) {
 			return protocol.OwnershipTransferMutationResult{},
 				fmt.Errorf("reason_code must be a 3-64 character lowercase token for reject")
 		}
@@ -207,7 +201,7 @@ func (registry *Service) CancelOwnershipTransfer(
 	ctx context.Context,
 	input OwnershipTransferStateChange,
 ) (protocol.OwnershipTransferMutationResult, error) {
-	if !ownershipTransferReasonPattern.MatchString(input.ReasonCode) {
+	if !protocol.IsOperatorClaimReviewReasonCode(input.ReasonCode) {
 		return protocol.OwnershipTransferMutationResult{},
 			fmt.Errorf("reason_code must be a 3-64 character lowercase token")
 	}
@@ -423,7 +417,7 @@ func validateOwnershipTransferActorFields(
 	evidenceHash string,
 	idempotencyKey string,
 ) (string, error) {
-	if !ownershipTransferActorPattern.MatchString(actorID) {
+	if !protocol.IsExitPartyID(actorID) {
 		return "", fmt.Errorf("actor_id is malformed")
 	}
 	if err := validateClaimText("reference", reference, 240); err != nil {

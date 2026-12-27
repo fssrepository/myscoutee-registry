@@ -785,13 +785,15 @@ func validateSafeHTTPSURL(name, value string, requireDeb bool) error {
 		protocol.HasCanonicalLineBreak(value) {
 		return requestError("invalid_request", name+" is malformed")
 	}
+	// ParseRequestURI treats a literal # as path or query data. The publication
+	// contract forbids fragment delimiters, including a trailing empty one.
 	parsed, err := url.ParseRequestURI(value)
 	if err != nil ||
 		parsed.Scheme != "https" ||
 		parsed.Host == "" ||
 		parsed.Hostname() == "" ||
 		parsed.User != nil ||
-		parsed.Fragment != "" ||
+		strings.ContainsRune(value, '#') ||
 		parsed.Opaque != "" {
 		return requestError(
 			"invalid_request",

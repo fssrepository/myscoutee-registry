@@ -86,9 +86,9 @@ func (sqliteStore *Store) VerifyRegistryCases(
 				event.SubjectID,
 			) ||
 			!validRegistryCaseCategory(event.Category) ||
-			!validRegistryCaseText(event.Reference, 240) ||
-			!validRegistryCaseText(event.ActorID, 120) ||
-			!validRegistryCaseToken(event.IdempotencyKey) {
+			!validAuditText(event.Reference, 240) ||
+			!validAuditText(event.ActorID, 120) ||
+			!validAuditToken(event.IdempotencyKey) {
 			return fmt.Errorf(
 				"%w: registry case event %d has invalid immutable fields",
 				store.ErrInconsistentState,
@@ -343,7 +343,7 @@ func validRegistryCaseCategory(category string) bool {
 	return true
 }
 
-func validRegistryCaseText(value string, maximum int) bool {
+func validAuditText(value string, maximum int) bool {
 	return utf8.ValidString(value) &&
 		len(value) >= 1 &&
 		len(value) <= maximum &&
@@ -351,7 +351,7 @@ func validRegistryCaseText(value string, maximum int) bool {
 		!protocol.HasCanonicalLineBreak(value)
 }
 
-func validRegistryCaseToken(value string) bool {
+func validAuditToken(value string) bool {
 	if len(value) < 8 || len(value) > 128 {
 		return false
 	}

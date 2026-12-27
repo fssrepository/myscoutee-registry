@@ -1,6 +1,17 @@
 package protocol
 
-import "strconv"
+import (
+	"regexp"
+	"strconv"
+)
+
+var exitPartyIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$`)
+
+// IsExitPartyID checks actor and beneficiary identifiers across exit reviews,
+// ownership transfers and final allocations, both on submission and on replay.
+func IsExitPartyID(value string) bool {
+	return exitPartyIDPattern.MatchString(value)
+}
 
 const (
 	ExitReviewRulesetVersion = "exit-review-v1"

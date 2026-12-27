@@ -602,17 +602,8 @@ func newExitLifecycleFixture(t *testing.T) exitLifecycleFixture {
 	approveExitLifecycleClaim(t, runtime, source, "source")
 	approveExitLifecycleClaim(t, runtime, target, "target")
 
-	settlementMonth := today.AddDate(0, -1, 0)
-	revenuePeriod := time.Date(
-		settlementMonth.Year(),
-		settlementMonth.Month(),
-		1,
-		0,
-		0,
-		0,
-		0,
-		time.UTC,
-	).Format("2006-01-02")
+	settlementMonth := time.Date(today.Year(), today.Month()-1, 1, 0, 0, 0, 0, time.UTC)
+	revenuePeriod := settlementMonth.Format("2006-01-02")
 	submitExitLifecycleRevenue(
 		t,
 		runtime,
