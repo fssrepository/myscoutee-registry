@@ -4,7 +4,7 @@ set -euo pipefail
 
 rail_script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 rail_registry_root="$(cd -- "$rail_script_dir/../.." && pwd -P)"
-rail_backend_root="${MYSCOUTEE_BACKEND_ROOT:-$rail_registry_root/../myscoutee-backend}"
+rail_backend_root="${MYSCOUTEE_BACKEND_ROOT:-$rail_registry_root/../myscoutee}"
 rail_scope="${REGISTRY_E2E_SCOPE:-qualification:java-go-rails}"
 rail_tmp_root="${TMPDIR:-/tmp}"
 rail_tmp_dir="$(mktemp -d "$rail_tmp_root/myscoutee-java-go-rails.XXXXXX")"
