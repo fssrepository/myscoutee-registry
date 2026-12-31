@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -42,28 +43,24 @@ func reconcileMerkleTree(ctx context.Context, database *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("read ledger for Merkle migration: %w", err)
 	}
-	entryHashes := make([]string, 0, ledgerCount)
+	defer rows.Close()
+	leaves := make([][]byte, 0, ledgerCount)
 	expectedIndex := int64(1)
 	for rows.Next() {
 		var ledgerIndex int64
 		var entryHash string
 		if err := rows.Scan(&ledgerIndex, &entryHash); err != nil {
-			rows.Close()
 			return fmt.Errorf("scan ledger for Merkle migration: %w", err)
 		}
-		if ledgerIndex != expectedIndex || !protocol.IsDigest(entryHash) {
-			rows.Close()
+		leaf, err := merkleLeafBytes(entryHash)
+		if ledgerIndex != expectedIndex || err != nil {
 			return fmt.Errorf("%w: cannot index a discontinuous or malformed ledger", store.ErrInconsistentState)
 		}
-		entryHashes = append(entryHashes, entryHash)
+		leaves = append(leaves, leaf)
 		expectedIndex++
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return fmt.Errorf("iterate ledger for Merkle migration: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close Merkle migration rows: %w", err)
 	}
 
 	tx, err := database.BeginTx(ctx, nil)
@@ -71,21 +68,13 @@ func reconcileMerkleTree(ctx context.Context, database *sql.DB) error {
 		return fmt.Errorf("begin Merkle migration: %w", err)
 	}
 	defer tx.Rollback()
-	frontier := make(map[int64][]byte)
-	for offset, entryHash := range entryHashes {
-		current, err := merkleLeafBytes(entryHash)
-		if err != nil {
-			return err
-		}
+	// Each set bit of offset represents one completed subtree on the frontier.
+	var frontier [64][]byte
+	for offset, current := range leaves {
 		nodeIndex := int64(offset)
 		level := int64(0)
 		for nodeIndex&1 == 1 {
-			left, ok := frontier[level]
-			if !ok {
-				return fmt.Errorf("%w: Merkle migration frontier is incomplete", store.ErrInconsistentState)
-			}
-			current = merkleNodeBytes(left, current)
-			delete(frontier, level)
+			current = merkleNodeBytes(frontier[level], current)
 			nodeIndex >>= 1
 			level++
 			if err := ensureMerkleNodeTx(ctx, tx, level, nodeIndex, current); err != nil {
@@ -116,7 +105,7 @@ func appendMerkleEntryTx(
 	nodeIndex := ledgerIndex - 1
 	level := int64(0)
 	for nodeIndex&1 == 1 {
-		left, err := completeMerkleSubtreeTx(ctx, tx, level, nodeIndex-1)
+		left, err := completeMerkleSubtree(ctx, tx, level, nodeIndex-1)
 		if err != nil {
 			return err
 		}
@@ -207,6 +196,7 @@ func (sqliteStore *Store) VerifyMerkleTree(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read Merkle nodes: %w", err)
 	}
+	defer rows.Close()
 	type persistedNode struct {
 		level int64
 		index int64
@@ -216,25 +206,20 @@ func (sqliteStore *Store) VerifyMerkleTree(ctx context.Context) error {
 	for rows.Next() {
 		var node persistedNode
 		if err := rows.Scan(&node.level, &node.index, &node.hash); err != nil {
-			rows.Close()
 			return fmt.Errorf("scan Merkle node: %w", err)
 		}
 		nodes = append(nodes, node)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return fmt.Errorf("iterate Merkle nodes: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close Merkle nodes: %w", err)
 	}
 
 	for _, node := range nodes {
-		left, err := sqliteStore.completeMerkleSubtree(ctx, node.level-1, node.index*2)
+		left, err := completeMerkleSubtree(ctx, sqliteStore.db, node.level-1, node.index*2)
 		if err != nil {
 			return err
 		}
-		right, err := sqliteStore.completeMerkleSubtree(ctx, node.level-1, node.index*2+1)
+		right, err := completeMerkleSubtree(ctx, sqliteStore.db, node.level-1, node.index*2+1)
 		if err != nil {
 			return err
 		}
@@ -366,7 +351,7 @@ func inclusionPathTx(
 	if size == 1 {
 		return nil
 	}
-	split := largestMerklePower(size)
+	split := protocol.MerkleSplitPoint(size)
 	if target < start+split {
 		if err := inclusionPathTx(ctx, tx, start, split, target, path); err != nil {
 			return err
@@ -408,7 +393,7 @@ func consistencyPathTx(
 		}
 		return nil
 	}
-	split := largestMerklePower(newSize)
+	split := protocol.MerkleSplitPoint(newSize)
 	if oldSize <= split {
 		if err := consistencyPathTx(ctx, tx, oldSize, start, split, completeOld, path); err != nil {
 			return err
@@ -442,9 +427,9 @@ func merkleSubtreeRootTx(
 	}
 	if size&(size-1) == 0 && start%size == 0 {
 		level := int64(bits.TrailingZeros64(uint64(size)))
-		return completeMerkleSubtreeTx(ctx, tx, level, start/size)
+		return completeMerkleSubtree(ctx, tx, level, start/size)
 	}
-	split := largestMerklePower(size)
+	split := protocol.MerkleSplitPoint(size)
 	left, err := merkleSubtreeRootTx(ctx, tx, start, split)
 	if err != nil {
 		return nil, err
@@ -456,15 +441,15 @@ func merkleSubtreeRootTx(
 	return merkleNodeBytes(left, right), nil
 }
 
-func completeMerkleSubtreeTx(
+func completeMerkleSubtree(
 	ctx context.Context,
-	tx *sql.Tx,
+	source queryRower,
 	level int64,
 	index int64,
 ) ([]byte, error) {
 	if level == 0 {
 		var entryHash string
-		if err := tx.QueryRowContext(ctx, `
+		if err := source.QueryRowContext(ctx, `
 			SELECT entry_hash
 			FROM ledger_entries
 			WHERE ledger_index = ?`,
@@ -475,36 +460,9 @@ func completeMerkleSubtreeTx(
 		return merkleLeafBytes(entryHash)
 	}
 	var result []byte
-	if err := tx.QueryRowContext(ctx, `
+	if err := source.QueryRowContext(ctx, `
 		SELECT node_hash
 		FROM ledger_merkle_nodes
-		WHERE tree_level = ? AND node_index = ?`,
-		level,
-		index,
-	).Scan(&result); err != nil {
-		return nil, fmt.Errorf("read Merkle node %d/%d: %w", level, index, err)
-	}
-	return result, nil
-}
-
-func (sqliteStore *Store) completeMerkleSubtree(
-	ctx context.Context,
-	level int64,
-	index int64,
-) ([]byte, error) {
-	if level == 0 {
-		var entryHash string
-		if err := sqliteStore.db.QueryRowContext(ctx, `
-			SELECT entry_hash FROM ledger_entries WHERE ledger_index = ?`,
-			index+1,
-		).Scan(&entryHash); err != nil {
-			return nil, fmt.Errorf("read Merkle leaf %d: %w", index, err)
-		}
-		return merkleLeafBytes(entryHash)
-	}
-	var result []byte
-	if err := sqliteStore.db.QueryRowContext(ctx, `
-		SELECT node_hash FROM ledger_merkle_nodes
 		WHERE tree_level = ? AND node_index = ?`,
 		level,
 		index,
@@ -523,17 +481,11 @@ func merkleTreeSizeTx(ctx context.Context, tx *sql.Tx) (int64, error) {
 }
 
 func merkleLeafBytes(entryHash string) ([]byte, error) {
-	if !protocol.IsDigest(entryHash) {
+	leaf, err := protocol.MerkleLeafBytes(entryHash)
+	if err != nil {
 		return nil, fmt.Errorf("%w: ledger entry hash is not canonical", store.ErrInconsistentState)
 	}
-	raw, err := hex.DecodeString(entryHash[len("sha256:"):])
-	if err != nil || len(raw) != sha256.Size {
-		return nil, fmt.Errorf("%w: ledger entry hash is not canonical", store.ErrInconsistentState)
-	}
-	message := make([]byte, 1+sha256.Size)
-	copy(message[1:], raw)
-	sum := sha256.Sum256(message)
-	return sum[:], nil
+	return leaf, nil
 }
 
 func merkleNodeBytes(left, right []byte) []byte {
@@ -549,21 +501,6 @@ func encodeMerkleHash(value []byte) string {
 	return "sha256:" + hex.EncodeToString(value)
 }
 
-func largestMerklePower(value int64) int64 {
-	power := int64(1)
-	for power<<1 < value {
-		power <<= 1
-	}
-	return power
-}
-
 func equalHash(left, right []byte) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	var difference byte
-	for index := range left {
-		difference |= left[index] ^ right[index]
-	}
-	return difference == 0
+	return subtle.ConstantTimeCompare(left, right) == 1
 }

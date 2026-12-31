@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
@@ -123,11 +124,6 @@ type ownershipTransferState struct {
 	LatestEvidenceHash         string
 	LatestReasonCode           string
 	LatestAcceptedAt           string
-}
-
-type ownershipTransferQueryer interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
 func (sqliteStore *Store) PrepareOwnershipTransfer(
@@ -330,21 +326,19 @@ func (sqliteStore *Store) PrepareOwnershipTransfer(
 	if err := insertOwnershipTransferEventTx(ctx, tx, event); err != nil {
 		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, err
 	}
-	if err := insertOwnershipTransferStateTx(
-		ctx,
-		tx,
-		ownershipTransferStateFromEvent(record, event),
-	); err != nil {
+	state := ownershipTransferStateFromEvent(record, event)
+	if err := insertOwnershipTransferStateTx(ctx, tx, state); err != nil {
 		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false,
 			fmt.Errorf("commit ownership transfer prepare: %w", err)
 	}
-	transfer, err := sqliteStore.OwnershipTransfer(ctx, record.TransferID)
-	if err != nil {
-		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, err
-	}
+	// Return the state committed by this transaction. A later read could
+	// observe a concurrent transition or fail after a successful commit.
+	transfer := ownershipTransferFromState(record, state)
+	transfer.Events = []store.OwnershipTransferEvent{event}
+	event.Signature = slices.Clone(event.Signature)
 	return event, transfer, false, nil
 }
 
@@ -427,11 +421,15 @@ func (sqliteStore *Store) AppendOwnershipTransferEvent(
 		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false,
 			store.ErrOwnershipTransferTransition
 	}
+	if !validPersistedTimestamp(current.Record.PreparedAt) {
+		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, store.ErrInconsistentState
+	}
 	if input.EffectiveDate < current.Record.PreparedAt[:len("2006-01-02")] ||
 		input.EffectiveDate < current.LatestEffectiveDate {
 		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false,
 			store.ErrOwnershipTransferTransition
 	}
+	var auditHead store.OperatorAuditEvent
 	if input.Action == protocol.OwnershipTransferActionComplete {
 		if input.EffectiveDate != input.AcceptedAt[:len("2006-01-02")] {
 			return store.OwnershipTransferEvent{},
@@ -482,13 +480,12 @@ func (sqliteStore *Store) AppendOwnershipTransferEvent(
 			return store.OwnershipTransferEvent{},
 				store.OwnershipTransfer{}, false, err
 		}
-		if err := ensureTransferCompletionAfterOperatorHead(
-			ctx,
-			tx,
-			input.AcceptedAt,
-		); err != nil {
-			return store.OwnershipTransferEvent{},
-				store.OwnershipTransfer{}, false, err
+		auditHead, err = operatorAuditHeadTx(ctx, tx)
+		if err != nil {
+			return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, err
+		}
+		if auditHead.AcceptedAt != "" && input.AcceptedAt <= auditHead.AcceptedAt {
+			return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, store.ErrOwnershipTransferClockBeforeHead
 		}
 	}
 
@@ -513,6 +510,9 @@ func (sqliteStore *Store) AppendOwnershipTransferEvent(
 		RegistryScope:             input.RegistryScope,
 		RegistryKeyID:             input.RegistryKeyID,
 	}
+	if event.PayloadHash != protocol.Digest(protocol.OwnershipTransferEventPayloadMessage(ownershipTransferProtocolEvent(event))) {
+		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, store.ErrInconsistentState
+	}
 	event.EventHash = protocol.Digest(
 		protocol.OwnershipTransferEventHashMessage(
 			ownershipTransferProtocolEvent(event),
@@ -526,19 +526,12 @@ func (sqliteStore *Store) AppendOwnershipTransferEvent(
 	if err := insertOwnershipTransferEventTx(ctx, tx, event); err != nil {
 		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, err
 	}
-	if err := insertOwnershipTransferStateTx(
-		ctx,
-		tx,
-		ownershipTransferStateFromEvent(current.Record, event),
-	); err != nil {
+	state := ownershipTransferStateFromEvent(current.Record, event)
+	if err := insertOwnershipTransferStateTx(ctx, tx, state); err != nil {
 		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, err
 	}
+	var completed *store.OwnershipTransferMembership
 	if event.Action == protocol.OwnershipTransferActionComplete {
-		auditHead, err := operatorAuditHeadTx(ctx, tx)
-		if err != nil {
-			return store.OwnershipTransferEvent{},
-				store.OwnershipTransfer{}, false, err
-		}
 		membership := store.OwnershipTransferMembership{
 			TransferID:           current.Record.TransferID,
 			CompletionEventIndex: event.EventIndex,
@@ -565,15 +558,18 @@ func (sqliteStore *Store) AppendOwnershipTransferEvent(
 			return store.OwnershipTransferEvent{},
 				store.OwnershipTransfer{}, false, err
 		}
+		completed = &membership
 	}
 	if err := tx.Commit(); err != nil {
 		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false,
 			fmt.Errorf("commit ownership transfer mutation: %w", err)
 	}
-	transfer, err := sqliteStore.OwnershipTransfer(ctx, input.TransferID)
-	if err != nil {
-		return store.OwnershipTransferEvent{}, store.OwnershipTransfer{}, false, err
-	}
+	// Return the state committed by this transaction. A later read could
+	// observe a concurrent transition or fail after a successful commit.
+	transfer := ownershipTransferFromState(current.Record, state)
+	transfer.Events = append(current.Events, event)
+	transfer.Membership = completed
+	event.Signature = slices.Clone(event.Signature)
 	return event, transfer, false, nil
 }
 
@@ -588,6 +584,10 @@ func (sqliteStore *Store) OwnershipTransfers(
 	ctx context.Context,
 	query store.OwnershipTransferQuery,
 ) (store.OwnershipTransferPage, error) {
+	capacity, err := pageCapacity(query.Limit)
+	if err != nil {
+		return store.OwnershipTransferPage{}, err
+	}
 	rows, err := sqliteStore.db.QueryContext(
 		ctx,
 		ownershipTransferStateSelect+`
@@ -612,7 +612,7 @@ func (sqliteStore *Store) OwnershipTransfers(
 			fmt.Errorf("list ownership transfer state rows: %w", err)
 	}
 	defer rows.Close()
-	states := make([]ownershipTransferState, 0, query.Limit+1)
+	states := make([]ownershipTransferState, 0, capacity+1)
 	for rows.Next() {
 		state, scanErr := scanOwnershipTransferState(rows)
 		if scanErr != nil {
@@ -663,7 +663,7 @@ func (sqliteStore *Store) OwnershipTransferHead(
 
 func ownershipTransferByIDQuery(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	transferID string,
 ) (store.OwnershipTransfer, error) {
 	record, err := ownershipTransferRecordByID(ctx, queryer, transferID)
@@ -706,7 +706,7 @@ func ownershipTransferByIDQuery(
 
 func ownershipTransferRecordByID(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	transferID string,
 ) (store.OwnershipTransferRecord, error) {
 	return scanOwnershipTransferRecord(queryer.QueryRowContext(
@@ -718,7 +718,7 @@ func ownershipTransferRecordByID(
 
 func ownershipTransferEventHeadQuery(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 ) (store.OwnershipTransferEvent, error) {
 	event, err := scanOwnershipTransferEvent(queryer.QueryRowContext(
 		ctx,
@@ -736,7 +736,7 @@ func ownershipTransferEventHeadQuery(
 
 func ownershipTransferEventHeadAt(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	acceptedAt string,
 ) (store.OwnershipTransferEvent, error) {
 	event, err := scanOwnershipTransferEvent(queryer.QueryRowContext(
@@ -757,7 +757,7 @@ func ownershipTransferEventHeadAt(
 
 func ownershipTransferEventByIdempotency(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	idempotencyKey string,
 ) (store.OwnershipTransferEvent, error) {
 	return scanOwnershipTransferEvent(queryer.QueryRowContext(
@@ -769,7 +769,7 @@ func ownershipTransferEventByIdempotency(
 
 func ownershipTransferEventsByTransfer(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	transferID string,
 ) ([]store.OwnershipTransferEvent, error) {
 	rows, err := queryer.QueryContext(
@@ -799,7 +799,7 @@ func ownershipTransferEventsByTransfer(
 
 func ownershipTransferMembershipByTransfer(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	transferID string,
 ) (store.OwnershipTransferMembership, bool, error) {
 	membership, err := scanOwnershipTransferMembership(
@@ -1256,38 +1256,12 @@ func exactVerifiedExitReviewTx(
 	sourceGroupID string,
 	verificationEventHash string,
 ) (store.ExitReview, store.ExitReviewEvent, error) {
-	review, err := exitReviewByIDQuery(ctx, tx, reviewID)
+	review, event, err := verifiedExitReviewTx(ctx, tx, reviewID, verificationEventHash, store.ErrOwnershipTransferExitBoundary)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return store.ExitReview{}, store.ExitReviewEvent{},
-				store.ErrOwnershipTransferExitBoundary
-		}
 		return store.ExitReview{}, store.ExitReviewEvent{}, err
 	}
-	if review.Status != protocol.ExitReviewStatusEligible ||
-		review.Record.TargetDeploymentID != deploymentID ||
-		review.Record.ClaimActionID != claimActionID ||
-		review.Record.GroupID != sourceGroupID ||
-		review.LatestEventHash != verificationEventHash ||
-		review.LatestAction != protocol.ExitReviewActionVerify {
-		return store.ExitReview{}, store.ExitReviewEvent{},
-			store.ErrOwnershipTransferExitBoundary
-	}
-	event, err := scanExitReviewEvent(tx.QueryRowContext(
-		ctx,
-		exitReviewEventSelect+`
-		WHERE review_id = ?
-		  AND event_hash = ?
-		  AND action = 'verify'
-		  AND resulting_status = 'verified-eligible'`,
-		reviewID,
-		verificationEventHash,
-	))
-	if err != nil ||
-		event.EventIndex != review.LatestEventIndex ||
-		event.RecordHash != review.Record.RecordHash {
-		return store.ExitReview{}, store.ExitReviewEvent{},
-			store.ErrOwnershipTransferExitBoundary
+	if review.Record.TargetDeploymentID != deploymentID || review.Record.ClaimActionID != claimActionID || review.Record.GroupID != sourceGroupID {
+		return store.ExitReview{}, store.ExitReviewEvent{}, store.ErrOwnershipTransferExitBoundary
 	}
 	return review, event, nil
 }
@@ -1380,21 +1354,6 @@ func ensureTransferCompletionAfterLedgerHead(
 		return fmt.Errorf("read ledger head before ownership completion: %w", err)
 	}
 	if acceptedAt <= ledgerAcceptedAt {
-		return store.ErrOwnershipTransferClockBeforeHead
-	}
-	return nil
-}
-
-func ensureTransferCompletionAfterOperatorHead(
-	ctx context.Context,
-	tx *sql.Tx,
-	acceptedAt string,
-) error {
-	head, err := operatorAuditHeadTx(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if head.AcceptedAt != "" && acceptedAt <= head.AcceptedAt {
 		return store.ErrOwnershipTransferClockBeforeHead
 	}
 	return nil

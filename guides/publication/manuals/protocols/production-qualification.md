@@ -11,13 +11,13 @@ Run from the registry repository without starting a Compose stack:
 ```bash
 go test ./...
 go test -race ./...
-go test -tags=e2e -count=1 -v ./tests/e2e
+node --test ../myscoutee/tests/e2e/functional/services/registry*.test.mjs
 go vet ./...
 go build -trimpath -o /tmp/myscoutee-registry .
 docker build -t myscoutee-registry:qualification .
 ```
 
-The complete untagged Go suite remains mandatory even when the tagged process
+The complete Go suite remains mandatory even when the MyScoutee Node.js process
 suite and the narrower Java rail gate pass. The process suite includes two
 simultaneously running registries and verifies distinct scopes, signing keys,
 SQLite paths, receipts, and ledger state. Public TLS and cross-host isolation

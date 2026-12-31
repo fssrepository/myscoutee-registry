@@ -237,7 +237,6 @@ func (registry *Service) LinkGlobalIdentity(
 		request.KeyVersion,
 		request.Suite,
 		request.NetworkIdentityCommitment,
-		false,
 	); err != nil {
 		return protocol.GlobalIdentityMutationResponse{}, err
 	}
@@ -349,7 +348,6 @@ func (registry *Service) ApplyGlobalIdentityLinkAction(
 			request.ReplacementKeyVersion,
 			request.ReplacementSuite,
 			request.ReplacementCommitment,
-			false,
 		); err != nil {
 			return protocol.GlobalIdentityMutationResponse{}, err
 		}
@@ -424,11 +422,7 @@ func (registry *Service) SubmitGlobalIdentityPresenceBatch(
 		int64(len(request.Commitments)) > request.TotalCommitmentCount ||
 		request.TotalCommitmentCount >
 			request.ChunkCount*globalIdentityMaximumCommitments ||
-		request.ChunkCount > maxInt64(1, request.TotalCommitmentCount) ||
-		(request.TotalCommitmentCount == 0 &&
-			(request.ChunkCount != 1 ||
-				request.ChunkIndex != 0 ||
-				len(request.Commitments) != 0)) ||
+		request.ChunkCount > max(1, request.TotalCommitmentCount) ||
 		(request.TotalCommitmentCount > 0 &&
 			len(request.Commitments) == 0) ||
 		!protocol.IsDigest(request.CommitmentSetHash) {
@@ -449,7 +443,6 @@ func (registry *Service) SubmitGlobalIdentityPresenceBatch(
 	if err := registry.validateGlobalIdentityKey(
 		request.KeyVersion,
 		request.Suite,
-		false,
 	); err != nil {
 		return protocol.GlobalIdentityPresenceBatchResponse{}, err
 	}
@@ -697,7 +690,7 @@ func (registry *Service) verifyGlobalIdentityRequest(
 	if err != nil {
 		return "", nil, err
 	}
-	publicKey, err := parseStoredPublicKey(deployment.PublicKeyDER)
+	publicKey, err := protocol.ParsePublicKeyDER(deployment.PublicKeyDER)
 	if err != nil {
 		return "", nil,
 			fmt.Errorf("%w: %v", store.ErrInconsistentState, err)
@@ -735,7 +728,6 @@ func (registry *Service) validateGlobalIdentityAlias(
 	keyVersion int64,
 	suite string,
 	commitment string,
-	requireActive bool,
 ) error {
 	if !protocol.IsDigest(commitment) {
 		return requestError(
@@ -746,14 +738,12 @@ func (registry *Service) validateGlobalIdentityAlias(
 	return registry.validateGlobalIdentityKey(
 		keyVersion,
 		suite,
-		requireActive,
 	)
 }
 
 func (registry *Service) validateGlobalIdentityKey(
 	keyVersion int64,
 	suite string,
-	requireActive bool,
 ) error {
 	if registry.globalIdentityKeys == nil ||
 		keyVersion < 1 ||
@@ -763,8 +753,9 @@ func (registry *Service) validateGlobalIdentityKey(
 			"requested VOPRF key is unavailable",
 		)
 	}
-	key, ok := registry.globalIdentityKeys.PublicKey(keyVersion)
-	if !ok || (requireActive && !key.Active) {
+	// Exact retries can use retired keys. The store enforces the active
+	// version when it accepts a new operation.
+	if _, ok := registry.globalIdentityKeys.PublicKey(keyVersion); !ok {
 		return requestError(
 			"global_identity_key_unavailable",
 			"requested VOPRF key is unavailable or retired",
@@ -961,10 +952,3 @@ var globalIdentityLinkIDPattern = regexp.MustCompile(`^gil_[0-9a-f]{32}$`)
 var globalIdentityPresenceSubmissionIDPattern = regexp.MustCompile(
 	`^gipsub_[0-9a-f]{32}$`,
 )
-
-func maxInt64(left, right int64) int64 {
-	if left > right {
-		return left
-	}
-	return right
-}

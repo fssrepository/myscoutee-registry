@@ -135,8 +135,7 @@ func (sqliteStore *Store) VerifyRegistryCases(
 		current, exists := expectedCases[event.CaseID]
 		switch event.Action {
 		case protocol.RegistryCaseActionFlag:
-			if exists || !validRegistryCaseSubject(event.SubjectType) ||
-				!validRegistryCaseSeverity(event.Severity) {
+			if exists || !validRegistryCaseSeverity(event.Severity) {
 				return fmt.Errorf(
 					"%w: registry case flag event %d has invalid semantics",
 					store.ErrInconsistentState,
@@ -194,11 +193,7 @@ func (sqliteStore *Store) VerifyRegistryCases(
 		previousAcceptedAt = acceptedAt
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return inconsistent("iterate registry case event chain", err)
-	}
-	if err := rows.Close(); err != nil {
-		return inconsistent("close registry case event chain", err)
 	}
 	for _, item := range expectedCases {
 		exists, lookupErr := registryCaseSubjectExists(
@@ -218,6 +213,7 @@ func (sqliteStore *Store) VerifyRegistryCases(
 	return sqliteStore.verifyRegistryCaseQueryRows(ctx, expectedCases)
 }
 
+// Consume the replayed cases once each, rejecting missing or duplicate rows.
 func (sqliteStore *Store) verifyRegistryCaseQueryRows(
 	ctx context.Context,
 	expected map[string]store.RegistryCase,
@@ -230,69 +226,31 @@ func (sqliteStore *Store) verifyRegistryCaseQueryRows(
 		return inconsistent("read registry case query rows", err)
 	}
 	defer rows.Close()
-	seen := make(map[string]bool, len(expected))
 	for rows.Next() {
 		actual, scanErr := scanRegistryCase(rows)
 		if scanErr != nil {
 			return inconsistent("scan registry case query row", scanErr)
 		}
 		expectedRow, exists := expected[actual.CaseID]
-		if !exists || !sameRegistryCase(actual, expectedRow) {
+		if !exists || actual != expectedRow {
 			return fmt.Errorf(
 				"%w: registry case query row %q differs from its audit events",
 				store.ErrInconsistentState,
 				actual.CaseID,
 			)
 		}
-		seen[actual.CaseID] = true
+		delete(expected, actual.CaseID)
 	}
 	if err := rows.Err(); err != nil {
 		return inconsistent("iterate registry case query rows", err)
 	}
-	if len(seen) != len(expected) {
+	if len(expected) != 0 {
 		return fmt.Errorf(
 			"%w: registry case query rows are incomplete",
 			store.ErrInconsistentState,
 		)
 	}
 	return nil
-}
-
-func sameRegistryCase(left, right store.RegistryCase) bool {
-	return left.CaseID == right.CaseID &&
-		left.Status == right.Status &&
-		left.SubjectType == right.SubjectType &&
-		left.SubjectID == right.SubjectID &&
-		left.Category == right.Category &&
-		left.Severity == right.Severity &&
-		left.FlagEvidenceHash == right.FlagEvidenceHash &&
-		left.FlagReference == right.FlagReference &&
-		left.FlagActorID == right.FlagActorID &&
-		left.FlaggedAt == right.FlaggedAt &&
-		left.FlagEventIndex == right.FlagEventIndex &&
-		left.FlagEventHash == right.FlagEventHash &&
-		left.ClearEvidenceHash == right.ClearEvidenceHash &&
-		left.ClearReference == right.ClearReference &&
-		left.ClearActorID == right.ClearActorID &&
-		left.ClearedAt == right.ClearedAt &&
-		left.ClearEventIndex == right.ClearEventIndex &&
-		left.ClearEventHash == right.ClearEventHash &&
-		left.LatestEventIndex == right.LatestEventIndex &&
-		left.LatestEventHash == right.LatestEventHash
-}
-
-func validRegistryCaseSubject(subjectType string) bool {
-	switch subjectType {
-	case protocol.RegistryCaseSubjectDeployment,
-		protocol.RegistryCaseSubjectClaim,
-		protocol.RegistryCaseSubjectGroup,
-		protocol.RegistryCaseSubjectQMAU,
-		protocol.RegistryCaseSubjectRevenue,
-		protocol.RegistryCaseSubjectLedger:
-		return true
-	default:
-		return false
-	}
 }
 
 func validRegistryCaseSeverity(severity string) bool {

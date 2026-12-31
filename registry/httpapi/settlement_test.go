@@ -8,7 +8,46 @@ import (
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/service"
+	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
+
+func signedSettlementQuery(
+	deployment operatorDeployment,
+	timestamp string,
+	nonce string,
+	queryID string,
+) protocol.SettlementQueryRequest {
+	request := protocol.SettlementQueryRequest{
+		ProtocolVersion: protocol.Version,
+		RegistryScope:   testRegistryScope,
+		DeploymentID:    deployment.id,
+		Timestamp:       timestamp,
+		Nonce:           nonce,
+		QueryID:         queryID,
+		CurrencyCode:    "USD",
+		FromPeriod:      "2026-06",
+		ThroughPeriod:   "2026-06",
+		Limit:           20,
+	}
+	request.PayloadHash = protocol.Digest(
+		protocol.SettlementQueryPayload(request),
+	)
+	request.Signature = protocol.EncodeSignature(ed25519.Sign(
+		deployment.privateKey,
+		protocol.CanonicalRequest(
+			http.MethodPost,
+			protocol.SettlementQueryPath,
+			request.ProtocolVersion,
+			request.RegistryScope,
+			request.DeploymentID,
+			request.Timestamp,
+			request.Nonce,
+			request.QueryID,
+			request.PayloadHash,
+		),
+	))
+	return request
+}
 
 func TestSettlementCalculationAndSignedHistoricalBeneficiaryQuery(t *testing.T) {
 	fixture := newOperatorAPIFixture(t)
@@ -23,7 +62,7 @@ func TestSettlementCalculationAndSignedHistoricalBeneficiaryQuery(t *testing.T) 
 		fixture.operatorAction(t, source, claimDraft),
 		http.StatusCreated,
 	)
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    source.id,
@@ -51,10 +90,7 @@ func TestSettlementCalculationAndSignedHistoricalBeneficiaryQuery(t *testing.T) 
 		1,
 		"",
 	)
-	status, body := jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.BatchPath,
+	status, body := fixture.post(t, protocol.BatchPath,
 		qmau,
 	)
 	if status != http.StatusCreated {
@@ -75,17 +111,14 @@ func TestSettlementCalculationAndSignedHistoricalBeneficiaryQuery(t *testing.T) 
 			revenueCurrency("USD", 10_000, 0, 1),
 		},
 	)
-	status, body = jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.RevenueBatchPath,
+	status, body = fixture.post(t, protocol.RevenueBatchPath,
 		revenue,
 	)
 	if status != http.StatusCreated {
 		t.Fatalf("settlement revenue status = %d, body = %s", status, body)
 	}
 
-	calculated, err := fixture.runtime.Service.CalculateSettlement(
+	calculated, err := fixture.svc.CalculateSettlement(
 		context.Background(),
 		"2026-06",
 		"USD",
@@ -124,7 +157,7 @@ func TestSettlementCalculationAndSignedHistoricalBeneficiaryQuery(t *testing.T) 
 	}
 	verifySettlementReceipt(t, receipt)
 
-	duplicate, err := fixture.runtime.Service.CalculateSettlement(
+	duplicate, err := fixture.svc.CalculateSettlement(
 		context.Background(),
 		"2026-06",
 		"USD",
@@ -137,6 +170,7 @@ func TestSettlementCalculationAndSignedHistoricalBeneficiaryQuery(t *testing.T) 
 		t.Fatalf("unchanged settlement did not return its immutable revision")
 	}
 
+	fixture.db.history = map[string]store.SettlementHistoryPage{source.id: {Items: []protocol.SettlementHistoryItem{{BeneficiaryType: protocol.SettlementBeneficiaryOperator, BeneficiaryID: claim.Receipt.GroupID}}}}
 	sourceQuery := signedSettlementQuery(
 		source,
 		fixture.now.Format("2006-01-02T15:04:05Z07:00"),
@@ -185,7 +219,7 @@ func TestSettlementCalculationAndSignedHistoricalBeneficiaryQuery(t *testing.T) 
 		),
 		http.StatusCreated,
 	)
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    laterMember.id,
@@ -220,47 +254,9 @@ func TestSettlementCalculationAndSignedHistoricalBeneficiaryQuery(t *testing.T) 
 	}
 	verifySettlementHistoryResponse(t, fixture, laterQuery, laterResponse)
 
-	if err := fixture.runtime.Service.VerifyState(context.Background()); err != nil {
+	if err := fixture.svc.VerifyState(context.Background()); err != nil {
 		t.Fatalf("verify full registry state with settlement: %v", err)
 	}
-}
-
-func signedSettlementQuery(
-	deployment operatorDeployment,
-	timestamp string,
-	nonce string,
-	queryID string,
-) protocol.SettlementQueryRequest {
-	request := protocol.SettlementQueryRequest{
-		ProtocolVersion: protocol.Version,
-		RegistryScope:   testRegistryScope,
-		DeploymentID:    deployment.id,
-		Timestamp:       timestamp,
-		Nonce:           nonce,
-		QueryID:         queryID,
-		CurrencyCode:    "USD",
-		FromPeriod:      "2026-06",
-		ThroughPeriod:   "2026-06",
-		Limit:           20,
-	}
-	request.PayloadHash = protocol.Digest(
-		protocol.SettlementQueryPayload(request),
-	)
-	request.Signature = protocol.EncodeSignature(ed25519.Sign(
-		deployment.privateKey,
-		protocol.CanonicalRequest(
-			http.MethodPost,
-			protocol.SettlementQueryPath,
-			request.ProtocolVersion,
-			request.RegistryScope,
-			request.DeploymentID,
-			request.Timestamp,
-			request.Nonce,
-			request.QueryID,
-			request.PayloadHash,
-		),
-	))
-	return request
 }
 
 func requestSettlementHistory(
@@ -270,10 +266,7 @@ func requestSettlementHistory(
 	wantStatus int,
 ) protocol.SettlementQueryResponse {
 	t.Helper()
-	status, body := jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.SettlementQueryPath,
+	status, body := fixture.post(t, protocol.SettlementQueryPath,
 		request,
 	)
 	if status != wantStatus {
@@ -342,10 +335,33 @@ func verifySettlementHistoryResponse(
 		t.Fatalf("parse settlement query response signature: %v", err)
 	}
 	if !protocol.Verify(
-		fixture.runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.SettlementQueryResponseMessage(response),
 		signature,
 	) {
 		t.Fatal("settlement query response signature verification failed")
 	}
+}
+
+func (s *validationStore) SettlementHistory(_ context.Context, q store.SettlementHistoryQuery) (store.SettlementHistoryPage, error) {
+	return s.history[q.DeploymentID], nil
+}
+func (s *validationStore) CalculateSettlement(_ context.Context, in store.SettlementCalculationInput, sign store.SettlementSigner) (store.SettlementRecord, bool, error) {
+	if s.settlement.SettlementID != "" {
+		return s.settlement, true, nil
+	}
+	r := store.SettlementRecord{SettlementID: in.CandidateSettlementID, Period: in.Period, CurrencyCode: in.CurrencyCode,
+		AcceptedAt: in.AcceptedAt, RegistryKeyID: in.RegistryKeyID, NetworkCommissionPoolMinor: 500, TTMCommissionBasisMinor: 10000,
+		RecentThreeMonthAverageMinor: 3333, ValuationAdjustmentBasisPoints: 2500, EffectiveValuationMultiplierBasisPoints: 37500, IndicativeNetworkValueMinor: 37500,
+		Allocations: []protocol.SettlementAllocation{{NetworkPoolAllocationMinor: 400, IndicativeValueAllocationMinor: 30000}, {NetworkPoolAllocationMinor: 100, IndicativeValueAllocationMinor: 7500}}}
+	r.SettlementHash = protocol.Digest(protocol.SettlementHashMessage(protocol.SettlementReceipt{
+		SettlementID: r.SettlementID, Period: r.Period, CurrencyCode: r.CurrencyCode, AcceptedAt: r.AcceptedAt, RegistryKeyID: r.RegistryKeyID, RegistryScope: in.RegistryScope,
+		NetworkCommissionPoolMinor: r.NetworkCommissionPoolMinor, TTMCommissionBasisMinor: r.TTMCommissionBasisMinor, ValuationIsNonBinding: true,
+		RecentThreeMonthAverageMinor: r.RecentThreeMonthAverageMinor, ValuationAdjustmentBasisPoints: r.ValuationAdjustmentBasisPoints,
+		EffectiveValuationMultiplierBasisPoints: r.EffectiveValuationMultiplierBasisPoints, IndicativeNetworkValueMinor: r.IndicativeNetworkValueMinor,
+	}))
+	sig, err := sign(r)
+	r.ReceiptSignature = sig
+	s.settlement = r
+	return r, false, err
 }

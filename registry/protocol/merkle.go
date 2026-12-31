@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/bits"
 	"strconv"
 )
 
@@ -38,15 +39,24 @@ type MerkleConsistencyProof struct {
 }
 
 func MerkleLeafHash(ledgerEntryHash string) (string, error) {
+	leaf, err := MerkleLeafBytes(ledgerEntryHash)
+	if err != nil {
+		return "", err
+	}
+	return encodeDigest(leaf), nil
+}
+
+// MerkleLeafBytes returns the binary RFC 9162 leaf hash for a canonical ledger digest.
+func MerkleLeafBytes(ledgerEntryHash string) ([]byte, error) {
 	entryHash, err := decodeDigest(ledgerEntryHash)
 	if err != nil {
-		return "", fmt.Errorf("decode ledger entry hash: %w", err)
+		return nil, fmt.Errorf("decode ledger entry hash: %w", err)
 	}
 	message := make([]byte, 1+len(entryHash))
 	message[0] = 0
 	copy(message[1:], entryHash)
 	sum := sha256.Sum256(message)
-	return encodeDigest(sum[:]), nil
+	return sum[:], nil
 }
 
 func MerkleNodeHash(leftHash, rightHash string) (string, error) {
@@ -58,12 +68,16 @@ func MerkleNodeHash(leftHash, rightHash string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("decode right Merkle hash: %w", err)
 	}
+	return encodeDigest(merkleNode(left, right)), nil
+}
+
+func merkleNode(left, right []byte) []byte {
 	message := make([]byte, 1+sha256.Size*2)
 	message[0] = 1
 	copy(message[1:1+sha256.Size], left)
 	copy(message[1+sha256.Size:], right)
 	sum := sha256.Sum256(message)
-	return encodeDigest(sum[:]), nil
+	return sum[:]
 }
 
 func MerkleEmptyRoot() string {
@@ -114,11 +128,11 @@ func VerifyMerkleInclusionProof(proof MerkleInclusionProof) error {
 	if proof.LedgerIndex < 1 || proof.LedgerIndex > proof.TreeHead.TreeSize {
 		return errors.New("ledger index is outside the signed Merkle tree")
 	}
-	leafHash, err := MerkleLeafHash(proof.LedgerEntryHash)
+	leafHash, err := MerkleLeafBytes(proof.LedgerEntryHash)
 	if err != nil {
 		return err
 	}
-	if leafHash != proof.LeafHash {
+	if encodeDigest(leafHash) != proof.LeafHash {
 		return errors.New("Merkle leaf hash does not commit to the ledger entry hash")
 	}
 	position := 0
@@ -136,7 +150,7 @@ func VerifyMerkleInclusionProof(proof MerkleInclusionProof) error {
 	if position != len(proof.AuditPath) {
 		return errors.New("Merkle inclusion proof contains extra audit nodes")
 	}
-	if root != proof.TreeHead.RootHash {
+	if encodeDigest(root) != proof.TreeHead.RootHash {
 		return errors.New("Merkle inclusion proof root does not match the signed tree head")
 	}
 	return nil
@@ -146,9 +160,10 @@ func VerifyMerkleConsistencyProof(proof MerkleConsistencyProof) error {
 	if err := VerifyMerkleTreeHead(proof.TreeHead); err != nil {
 		return err
 	}
+	knownRoot, err := decodeDigest(proof.OldRootHash)
 	if proof.OldTreeSize < 0 ||
 		proof.OldTreeSize > proof.TreeHead.TreeSize ||
-		!IsDigest(proof.OldRootHash) {
+		err != nil {
 		return errors.New("Merkle consistency proof contains invalid tree sizes or root")
 	}
 	if proof.OldTreeSize == 0 {
@@ -168,7 +183,7 @@ func VerifyMerkleConsistencyProof(proof MerkleConsistencyProof) error {
 		proof.OldTreeSize,
 		proof.TreeHead.TreeSize,
 		true,
-		proof.OldRootHash,
+		knownRoot,
 		proof.AuditPath,
 		&position,
 	)
@@ -178,7 +193,7 @@ func VerifyMerkleConsistencyProof(proof MerkleConsistencyProof) error {
 	if position != len(proof.AuditPath) {
 		return errors.New("Merkle consistency proof contains extra audit nodes")
 	}
-	if oldRoot != proof.OldRootHash || newRoot != proof.TreeHead.RootHash {
+	if encodeDigest(oldRoot) != proof.OldRootHash || encodeDigest(newRoot) != proof.TreeHead.RootHash {
 		return errors.New("Merkle consistency proof does not match the supplied roots")
 	}
 	return nil
@@ -188,44 +203,44 @@ func rebuildInclusionRoot(
 	start int64,
 	size int64,
 	target int64,
-	leafHash string,
+	leafHash []byte,
 	path []string,
 	position *int,
-) (string, error) {
+) ([]byte, error) {
 	if size == 1 {
 		return leafHash, nil
 	}
-	split := largestPowerOfTwoLessThan(size)
+	split := MerkleSplitPoint(size)
 	if target < start+split {
 		left, err := rebuildInclusionRoot(start, split, target, leafHash, path, position)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		right, err := nextAuditHash(path, position)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		return MerkleNodeHash(left, right)
+		return merkleNode(left, right), nil
 	}
 	right, err := rebuildInclusionRoot(start+split, size-split, target, leafHash, path, position)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	left, err := nextAuditHash(path, position)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return MerkleNodeHash(left, right)
+	return merkleNode(left, right), nil
 }
 
 func rebuildConsistencyRoots(
 	oldSize int64,
 	newSize int64,
 	useKnownOldRoot bool,
-	knownOldRoot string,
+	knownOldRoot []byte,
 	path []string,
 	position *int,
-) (string, string, error) {
+) ([]byte, []byte, error) {
 	if oldSize == newSize {
 		if useKnownOldRoot {
 			return knownOldRoot, knownOldRoot, nil
@@ -233,7 +248,7 @@ func rebuildConsistencyRoots(
 		root, err := nextAuditHash(path, position)
 		return root, root, err
 	}
-	split := largestPowerOfTwoLessThan(newSize)
+	split := MerkleSplitPoint(newSize)
 	if oldSize <= split {
 		oldLeft, newLeft, err := rebuildConsistencyRoots(
 			oldSize,
@@ -244,14 +259,13 @@ func rebuildConsistencyRoots(
 			position,
 		)
 		if err != nil {
-			return "", "", err
+			return nil, nil, err
 		}
 		right, err := nextAuditHash(path, position)
 		if err != nil {
-			return "", "", err
+			return nil, nil, err
 		}
-		newRoot, err := MerkleNodeHash(newLeft, right)
-		return oldLeft, newRoot, err
+		return oldLeft, merkleNode(newLeft, right), nil
 	}
 	oldRight, newRight, err := rebuildConsistencyRoots(
 		oldSize-split,
@@ -262,38 +276,35 @@ func rebuildConsistencyRoots(
 		position,
 	)
 	if err != nil {
-		return "", "", err
+		return nil, nil, err
 	}
 	left, err := nextAuditHash(path, position)
 	if err != nil {
-		return "", "", err
+		return nil, nil, err
 	}
-	oldRoot, err := MerkleNodeHash(left, oldRight)
-	if err != nil {
-		return "", "", err
-	}
-	newRoot, err := MerkleNodeHash(left, newRight)
-	return oldRoot, newRoot, err
+	return merkleNode(left, oldRight), merkleNode(left, newRight), nil
 }
 
-func nextAuditHash(path []string, position *int) (string, error) {
+func nextAuditHash(path []string, position *int) ([]byte, error) {
 	if *position >= len(path) {
-		return "", errors.New("Merkle proof audit path is truncated")
+		return nil, errors.New("Merkle proof audit path is truncated")
 	}
-	value := path[*position]
+	value, err := decodeDigest(path[*position])
 	*position++
-	if !IsDigest(value) {
-		return "", errors.New("Merkle proof contains a malformed audit hash")
+	if err != nil {
+		return nil, errors.New("Merkle proof contains a malformed audit hash")
 	}
 	return value, nil
 }
 
-func largestPowerOfTwoLessThan(value int64) int64 {
-	power := int64(1)
-	for power<<1 < value {
-		power <<= 1
+// MerkleSplitPoint returns the number of leaves in the left subtree.
+// For a nontrivial tree this is the largest power of two strictly below
+// size. Finding the top bit of size-1 avoids overflowing a signed shift.
+func MerkleSplitPoint(size int64) int64 {
+	if size < 2 {
+		return 0
 	}
-	return power
+	return int64(1) << (bits.Len64(uint64(size-1)) - 1)
 }
 
 func decodeDigest(value string) ([]byte, error) {

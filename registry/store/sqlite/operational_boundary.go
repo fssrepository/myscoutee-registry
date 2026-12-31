@@ -1,12 +1,12 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/x509"
+
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
@@ -255,19 +255,11 @@ func (sqliteStore *Store) verifyIdentityBoundary(
 		identity.ProtocolVersion != protocol.Version ||
 		identity.RegistryScope != registryScope ||
 		identity.RegistryKeyID != registryKeyID ||
-		!bytes.Equal(identity.PublicKeyDER, registryPublicKeyDER(registryPublicKey)) ||
+		!protocol.MatchesPublicKeyDER(registryPublicKey, identity.PublicKeyDER) ||
 		!validPersistedTimestamp(identity.CreatedAt) {
 		return inconsistentMessage("operational registry identity does not match the configured trust anchor")
 	}
 	return nil
-}
-
-func registryPublicKeyDER(publicKey ed25519.PublicKey) []byte {
-	der, err := x509.MarshalPKIXPublicKey(publicKey)
-	if err != nil {
-		return nil
-	}
-	return der
 }
 
 func (sqliteStore *Store) verifyLedgerBoundary(
@@ -276,51 +268,22 @@ func (sqliteStore *Store) verifyLedgerBoundary(
 	registryKeyID string,
 	registryScope string,
 ) error {
-	rows, err := sqliteStore.db.QueryContext(ctx, `
-		SELECT
-			protocol_version,
-			registry_scope,
-			ledger_index,
-			entry_type,
-			deployment_id,
-			batch_id,
-			kind,
-			period,
-			ruleset_version,
-			qualified_mau_count,
-			batch_hash,
-			previous_entry_hash,
-			entry_hash,
-			accepted_at
-		FROM ledger_entries
-		ORDER BY ledger_index DESC
-		LIMIT 2`)
+	entries, err := readAuditRows(ctx, sqliteStore.db, "operational ledger boundary", ledgerEntrySelect+" ORDER BY ledger_index DESC LIMIT 2", scanLedgerEntry)
 	if err != nil {
-		return inconsistent("read operational ledger boundary", err)
-	}
-	defer rows.Close()
-	entries := make([]protocol.LedgerEntry, 0, 2)
-	for rows.Next() {
-		entry, err := scanOperationalLedgerEntry(rows)
-		if err != nil {
-			return inconsistent("scan operational ledger boundary", err)
-		}
-		entries = append(entries, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return inconsistent("iterate operational ledger boundary", err)
+		return err
 	}
 	if len(entries) == 0 {
 		return nil
 	}
 	head := entries[0]
+	headTime, headErr := time.Parse(time.RFC3339Nano, head.AcceptedAt)
 	if head.LedgerIndex < 1 ||
 		head.ProtocolVersion != protocol.Version ||
 		head.RegistryScope != registryScope ||
 		!protocol.IsDigest(head.BatchHash) ||
 		!protocol.IsDigest(head.PreviousEntryHash) ||
 		!protocol.IsDigest(head.EntryHash) ||
-		!validPersistedTimestamp(head.AcceptedAt) ||
+		headErr != nil || !strings.HasSuffix(head.AcceptedAt, "Z") ||
 		head.EntryHash != protocol.Digest(protocol.LedgerEntryMessage(head)) {
 		return inconsistentMessage("operational ledger head is invalid")
 	}
@@ -338,9 +301,8 @@ func (sqliteStore *Store) verifyLedgerBoundary(
 			previous.EntryHash != protocol.Digest(protocol.LedgerEntryMessage(previous)) {
 			return inconsistentMessage("operational ledger head does not extend its trusted predecessor")
 		}
-		headTime, headErr := time.Parse(time.RFC3339Nano, head.AcceptedAt)
 		previousTime, previousErr := time.Parse(time.RFC3339Nano, previous.AcceptedAt)
-		if headErr != nil || previousErr != nil || headTime.Before(previousTime) {
+		if previousErr != nil || !strings.HasSuffix(previous.AcceptedAt, "Z") || headTime.Before(previousTime) {
 			return inconsistentMessage("operational ledger boundary has invalid timestamp ordering")
 		}
 	}
@@ -356,27 +318,6 @@ func (sqliteStore *Store) verifyLedgerBoundary(
 		return err
 	}
 	return nil
-}
-
-func scanOperationalLedgerEntry(scanner rowScanner) (protocol.LedgerEntry, error) {
-	var entry protocol.LedgerEntry
-	err := scanner.Scan(
-		&entry.ProtocolVersion,
-		&entry.RegistryScope,
-		&entry.LedgerIndex,
-		&entry.EntryType,
-		&entry.DeploymentID,
-		&entry.BatchID,
-		&entry.Kind,
-		&entry.Period,
-		&entry.RulesetVersion,
-		&entry.QualifiedMAUCount,
-		&entry.BatchHash,
-		&entry.PreviousEntryHash,
-		&entry.EntryHash,
-		&entry.AcceptedAt,
-	)
-	return entry, err
 }
 
 func (sqliteStore *Store) verifyLedgerSourceBoundary(
@@ -535,11 +476,11 @@ func (sqliteStore *Store) verifyMerkleAppendBoundary(
 		).Scan(&persisted); err != nil {
 			return inconsistent("read operational Merkle frontier", err)
 		}
-		left, err := sqliteStore.completeMerkleSubtree(ctx, level-1, parentIndex*2)
+		left, err := completeMerkleSubtree(ctx, sqliteStore.db, level-1, parentIndex*2)
 		if err != nil {
 			return err
 		}
-		right, err := sqliteStore.completeMerkleSubtree(ctx, level-1, parentIndex*2+1)
+		right, err := completeMerkleSubtree(ctx, sqliteStore.db, level-1, parentIndex*2+1)
 		if err != nil {
 			return err
 		}
@@ -561,7 +502,7 @@ func (sqliteStore *Store) verifyCheckpointBoundary(
 	registryKeyID string,
 	registryScope string,
 ) error {
-	rows, err := sqliteStore.db.QueryContext(ctx, `
+	records, err := readAuditRows(ctx, sqliteStore.db, "operational checkpoint boundary", `
 		SELECT
 			registry_scope,
 			checkpoint_date,
@@ -575,21 +516,9 @@ func (sqliteStore *Store) verifyCheckpointBoundary(
 			signature
 		FROM checkpoints
 		ORDER BY checkpoint_date DESC
-		LIMIT 2`)
+		LIMIT 2`, scanCheckpoint)
 	if err != nil {
-		return inconsistent("read operational checkpoint boundary", err)
-	}
-	defer rows.Close()
-	records := make([]store.CheckpointRecord, 0, 2)
-	for rows.Next() {
-		record, err := scanCheckpoint(rows)
-		if err != nil {
-			return err
-		}
-		records = append(records, record)
-	}
-	if err := rows.Err(); err != nil {
-		return inconsistent("iterate operational checkpoint boundary", err)
+		return err
 	}
 	if len(records) == 0 {
 		return nil
@@ -646,24 +575,9 @@ func (sqliteStore *Store) verifyOperatorBoundary(
 	registryKeyID string,
 	registryScope string,
 ) error {
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		operatorAuditSelect+" ORDER BY audit_index DESC LIMIT 2",
-	)
+	events, err := readAuditRows(ctx, sqliteStore.db, "operational operator boundary", operatorAuditSelect+" ORDER BY audit_index DESC LIMIT 2", scanOperatorAuditEvent)
 	if err != nil {
-		return inconsistent("read operational operator boundary", err)
-	}
-	defer rows.Close()
-	events := make([]store.OperatorAuditEvent, 0, 2)
-	for rows.Next() {
-		event, err := scanOperatorAuditEvent(rows)
-		if err != nil {
-			return err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return inconsistent("iterate operational operator boundary", err)
+		return err
 	}
 	if len(events) == 0 {
 		return nil
@@ -676,7 +590,7 @@ func (sqliteStore *Store) verifyOperatorBoundary(
 		return inconsistentMessage("operational operator audit head has invalid metadata")
 	}
 	if len(events) == 1 {
-		if head.PreviousAuditHash != protocol.OperatorAuditZeroHash {
+		if head.AuditIndex != 1 || head.PreviousAuditHash != protocol.OperatorAuditZeroHash {
 			return inconsistentMessage("operational operator audit genesis link is invalid")
 		}
 	} else if events[1].AuditIndex != head.AuditIndex-1 ||
@@ -692,13 +606,9 @@ func (sqliteStore *Store) verifyOperatorBoundary(
 	).Scan(&publicKeyDER); err != nil {
 		return inconsistent("read operator boundary deployment key", err)
 	}
-	parsedKey, err := x509.ParsePKIXPublicKey(publicKeyDER)
+	deploymentPublicKey, err := protocol.ParsePublicKeyDER(publicKeyDER)
 	if err != nil {
 		return inconsistent("parse operator boundary deployment key", err)
-	}
-	deploymentPublicKey, ok := parsedKey.(ed25519.PublicKey)
-	if !ok || len(deploymentPublicKey) != ed25519.PublicKeySize {
-		return inconsistentMessage("operator boundary deployment key is not Ed25519")
 	}
 	submission, err := sqliteStore.operatorClaimSubmissionByAction(
 		ctx,
@@ -733,25 +643,7 @@ func (sqliteStore *Store) verifyOperatorBoundary(
 		) {
 		return inconsistentMessage("operational operator audit deployment proof is invalid")
 	}
-	expectedAuditHash := protocol.Digest(protocol.OperatorAuditMessage(
-		head.AuditIndex,
-		head.ActionID,
-		head.DeploymentID,
-		head.SubjectDeploymentID,
-		head.RelatedDeploymentID,
-		head.Action,
-		head.PayloadHash,
-		head.AcceptedAt,
-		head.ClaimState,
-		head.GroupID,
-		head.LinkID,
-		head.TokenID,
-		head.ClientTokenHash,
-		head.SourceClaimActionID,
-		head.SourcePrivateRecordHash,
-		head.TokenExpiresAt,
-		head.PreviousAuditHash,
-	))
+	expectedAuditHash := operatorAuditHash(head)
 	if expectedAuditHash != head.AuditHash ||
 		!ed25519.Verify(
 			registryPublicKey,
@@ -818,7 +710,7 @@ func (sqliteStore *Store) verifyClaimReviewBoundary(
 	registryKeyID string,
 	registryScope string,
 ) error {
-	rows, err := sqliteStore.db.QueryContext(ctx, `
+	reviews, err := readAuditRows(ctx, sqliteStore.db, "operational claim-review boundary", `
 		SELECT
 			review_index,
 			review_id,
@@ -838,21 +730,9 @@ func (sqliteStore *Store) verifyClaimReviewBoundary(
 			signature
 		FROM operator_claim_reviews
 		ORDER BY review_index DESC
-		LIMIT 2`)
+		LIMIT 2`, scanOperatorClaimReview)
 	if err != nil {
-		return inconsistent("read operational claim-review boundary", err)
-	}
-	defer rows.Close()
-	reviews := make([]store.OperatorClaimReview, 0, 2)
-	for rows.Next() {
-		review, err := scanOperatorClaimReview(rows)
-		if err != nil {
-			return err
-		}
-		reviews = append(reviews, review)
-	}
-	if err := rows.Err(); err != nil {
-		return inconsistent("iterate operational claim-review boundary", err)
+		return err
 	}
 	if len(reviews) == 0 {
 		return nil
@@ -870,7 +750,7 @@ func (sqliteStore *Store) verifyClaimReviewBoundary(
 		return inconsistentMessage("operational claim-review head has invalid metadata")
 	}
 	if len(reviews) == 1 {
-		if head.PreviousReviewHash != protocol.OperatorClaimReviewZeroHash {
+		if head.ReviewIndex != 1 || head.PreviousReviewHash != protocol.OperatorClaimReviewZeroHash {
 			return inconsistentMessage("operational claim-review genesis link is invalid")
 		}
 	} else if reviews[1].ReviewIndex != head.ReviewIndex-1 ||
@@ -887,18 +767,51 @@ func (sqliteStore *Store) verifyClaimReviewBoundary(
 	) {
 		return inconsistentMessage("operational claim-review registry proof is invalid")
 	}
-	var statusReviewIndex int64
-	var statusReviewHash string
+	// The last review stays in history when its deployment submits a new
+	// claim. Only accept a reset projection if a later signed audit event
+	// for this deployment accounts for the replacement.
+	var claimID, reviewHash string
+	var reviewIndex int64
 	if err := sqliteStore.db.QueryRowContext(ctx, `
-		SELECT review_index, review_hash
+		SELECT claim_action_id, review_index, review_hash
 		FROM operator_claim_status
-		WHERE deployment_id = ? AND claim_action_id = ?`,
-		head.DeploymentID,
-		head.ClaimActionID,
-	).Scan(&statusReviewIndex, &statusReviewHash); err != nil ||
-		statusReviewIndex != head.ReviewIndex ||
-		statusReviewHash != head.ReviewHash {
-		return inconsistentMessage("operational claim-review status boundary is invalid")
+		WHERE deployment_id = ?`, head.DeploymentID,
+	).Scan(&claimID, &reviewIndex, &reviewHash); err != nil {
+		return inconsistent("read operational claim-review status boundary", err)
+	}
+	if claimID == head.ClaimActionID {
+		if reviewIndex != head.ReviewIndex || reviewHash != head.ReviewHash {
+			return inconsistentMessage("operational claim-review status boundary is invalid")
+		}
+		return nil
+	}
+	var replaced bool
+	if reviewIndex != 0 || reviewHash != protocol.OperatorClaimReviewZeroHash {
+		return inconsistentMessage("operational claim-review status boundary has a stale review")
+	}
+	if err := sqliteStore.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM operator_claim_status s
+			JOIN operator_audit_events current
+			  ON current.action_id = s.claim_action_id
+			 AND current.deployment_id = s.deployment_id
+			 AND current.audit_index = s.claim_audit_index
+			 AND current.audit_hash = s.claim_audit_hash
+			JOIN operator_audit_events prior
+			  ON prior.deployment_id = s.deployment_id
+			 AND prior.action_id = ?
+			WHERE s.deployment_id = ? AND s.claim_action_id = ?
+			  AND current.audit_index > prior.audit_index
+			  AND current.action_type IN (?, ?) AND current.claim_state = ?
+			  AND s.verification_state IN (?, ?)
+			  AND s.review_id = '' AND s.approved_at = ''
+		)`, head.ClaimActionID, head.DeploymentID, claimID,
+		protocol.OperatorActionClaim, protocol.OperatorActionRedeemClientToken,
+		protocol.OperatorClaimStatePendingReview,
+		protocol.OperatorClaimStatePendingReview, protocol.OperatorClaimStateWithdrawn,
+	).Scan(&replaced); err != nil || !replaced {
+		return inconsistentMessage("operational claim-review status boundary has no replacement claim")
 	}
 	return nil
 }
@@ -909,32 +822,11 @@ func (sqliteStore *Store) verifyClaimEligibilityBoundary(
 	registryKeyID string,
 	registryScope string,
 ) error {
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		operatorClaimEligibilitySelect+`
+	decisions, err := readAuditRows(ctx, sqliteStore.db, "operational claim-eligibility boundary", operatorClaimEligibilitySelect+`
 		ORDER BY eligibility_index DESC
-		LIMIT 2`,
-	)
+		LIMIT 2`, scanOperatorClaimEligibility)
 	if err != nil {
-		return inconsistent(
-			"read operational claim-eligibility boundary",
-			err,
-		)
-	}
-	defer rows.Close()
-	decisions := make([]store.OperatorClaimEligibility, 0, 2)
-	for rows.Next() {
-		decision, err := scanOperatorClaimEligibility(rows)
-		if err != nil {
-			return err
-		}
-		decisions = append(decisions, decision)
-	}
-	if err := rows.Err(); err != nil {
-		return inconsistent(
-			"iterate operational claim-eligibility boundary",
-			err,
-		)
+		return err
 	}
 	if len(decisions) == 0 {
 		return nil
@@ -958,7 +850,7 @@ func (sqliteStore *Store) verifyClaimEligibilityBoundary(
 		)
 	}
 	if len(decisions) == 1 {
-		if head.PreviousEligibilityHash !=
+		if head.EligibilityIndex != 1 || head.PreviousEligibilityHash !=
 			protocol.OperatorClaimEligibilityZeroHash {
 			return inconsistentMessage(
 				"operational claim-eligibility genesis link is invalid",
@@ -1027,24 +919,9 @@ func (sqliteStore *Store) verifyAnnouncementBoundary(
 	registryKeyID string,
 	registryScope string,
 ) error {
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		announcementSelect+" ORDER BY sequence DESC LIMIT 2",
-	)
+	records, err := readAuditRows(ctx, sqliteStore.db, "operational announcement boundary", announcementSelect+" ORDER BY sequence DESC LIMIT 2", scanPersistedAnnouncement)
 	if err != nil {
-		return inconsistent("read operational announcement boundary", err)
-	}
-	defer rows.Close()
-	records := make([]persistedAnnouncement, 0, 2)
-	for rows.Next() {
-		record, err := scanPersistedAnnouncement(rows)
-		if err != nil {
-			return err
-		}
-		records = append(records, record)
-	}
-	if err := rows.Err(); err != nil {
-		return inconsistent("iterate operational announcement boundary", err)
+		return err
 	}
 	if len(records) == 0 {
 		return nil
@@ -1062,55 +939,15 @@ func (sqliteStore *Store) verifyAnnouncementBoundary(
 		return inconsistentMessage("operational announcement head has invalid metadata")
 	}
 	if len(records) == 1 {
-		if entry.PreviousAnnouncementHash != protocol.AnnouncementZeroHash {
+		if entry.Sequence != 1 || entry.PreviousAnnouncementHash != protocol.AnnouncementZeroHash {
 			return inconsistentMessage("operational announcement genesis link is invalid")
 		}
 	} else if records[1].entry.Sequence != entry.Sequence-1 ||
 		records[1].entry.AnnouncementHash != entry.PreviousAnnouncementHash {
 		return inconsistentMessage("operational announcement head does not extend its predecessor")
 	}
-	contentHash := protocol.Digest(protocol.AnnouncementContentMessage(
-		entry.TitleKey,
-		entry.BodyKey,
-		entry.Localizations,
-	))
-	linksHash := protocol.Digest(protocol.AnnouncementLinksMessage(entry.Links))
-	manifestHash := protocol.AnnouncementZeroHash
-	updateChannel := ""
-	if entry.UpdateManifest != nil {
-		manifestHash = protocol.Digest(
-			protocol.UpdateManifestMessage(*entry.UpdateManifest),
-		)
-		updateChannel = entry.UpdateManifest.Channel
-	}
-	expectedDraftHash := protocol.Digest(protocol.AnnouncementDraftMessage(
-		entry.PublicationID,
-		entry.Kind,
-		entry.Severity,
-		entry.PublishedAt,
-		entry.ExpiresAt,
-		entry.ContentHash,
-		entry.LinksHash,
-		entry.UpdateManifestHash,
-	))
-	if entry.ContentHash != contentHash ||
-		entry.LinksHash != linksHash ||
-		entry.UpdateManifestHash != manifestHash ||
-		head.updateChannel != updateChannel ||
-		head.draftHash != expectedDraftHash ||
-		entry.AnnouncementHash != protocol.Digest(
-			protocol.AnnouncementEntryMessage(entry),
-		) ||
-		!ed25519.Verify(
-			registryPublicKey,
-			protocol.AnnouncementReceiptMessage(entry),
-			head.signature,
-		) ||
-		!knownAnnouncementKind(entry.Kind) ||
-		!knownAnnouncementSeverity(entry.Severity) ||
-		(entry.Kind == protocol.AnnouncementKindUpdate) !=
-			(entry.UpdateManifest != nil) {
-		return inconsistentMessage("operational announcement head proof is invalid")
+	if err := head.verifyProof(registryPublicKey); err != nil {
+		return inconsistent("operational announcement head proof is invalid", err)
 	}
 	return nil
 }

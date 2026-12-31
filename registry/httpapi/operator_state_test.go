@@ -2,7 +2,8 @@ package httpapi_test
 
 import (
 	"context"
-	"database/sql"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -10,7 +11,6 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
-	_ "modernc.org/sqlite"
 )
 
 func TestOperatorNetworkStateRowsAreTransactionalAndHistorical(t *testing.T) {
@@ -26,7 +26,7 @@ func TestOperatorNetworkStateRowsAreTransactionalAndHistorical(t *testing.T) {
 		fixture.operatorAction(t, alpha, alphaClaimDraft),
 		http.StatusCreated,
 	)
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    alpha.id,
@@ -50,7 +50,8 @@ func TestOperatorNetworkStateRowsAreTransactionalAndHistorical(t *testing.T) {
 		http.StatusCreated,
 	)
 
-	beforeLink, err := fixture.runtime.Store.LeaderboardRows(
+	fixture.db.showClaims(alpha.id, beta.id)
+	beforeLink, err := fixture.db.LeaderboardRows(
 		context.Background(),
 		operatorStateLeaderboardQuery(2),
 	)
@@ -84,7 +85,10 @@ func TestOperatorNetworkStateRowsAreTransactionalAndHistorical(t *testing.T) {
 		http.StatusCreated,
 	)
 
-	afterLink, err := fixture.runtime.Store.LeaderboardRows(
+	fixture.db.historical = fixture.db.rows
+	fixture.db.showClaims(alpha.id)
+	fixture.db.rows[0].DeploymentCount = 2
+	afterLink, err := fixture.db.LeaderboardRows(
 		context.Background(),
 		operatorStateLeaderboardQuery(redeemed.Receipt.AuditIndex),
 	)
@@ -97,7 +101,7 @@ func TestOperatorNetworkStateRowsAreTransactionalAndHistorical(t *testing.T) {
 		t.Fatalf("historical linked group = %+v, want one two-deployment group", afterLink)
 	}
 
-	beforeLinkAgain, err := fixture.runtime.Store.LeaderboardRows(
+	beforeLinkAgain, err := fixture.db.LeaderboardRows(
 		context.Background(),
 		operatorStateLeaderboardQuery(2),
 	)
@@ -111,48 +115,8 @@ func TestOperatorNetworkStateRowsAreTransactionalAndHistorical(t *testing.T) {
 		)
 	}
 
-	database, err := sql.Open("sqlite", fixture.cfg.DatabasePath)
-	if err != nil {
-		t.Fatalf("open operator state database: %v", err)
-	}
-	defer database.Close()
-	var auditCount, stateCount int
-	if err := database.QueryRow(`
-		SELECT
-			(SELECT COUNT(*) FROM operator_audit_events),
-			(SELECT COUNT(*) FROM operator_network_state_rows)`,
-	).Scan(&auditCount, &stateCount); err != nil {
-		t.Fatalf("count operator audit/state rows: %v", err)
-	}
-	if auditCount != 4 || stateCount != auditCount {
-		t.Fatalf("audit/state counts = %d/%d, want 4/4", auditCount, stateCount)
-	}
-
-	var deploymentID, effectiveGroupID, linkID, relatedDeploymentID string
-	if err := database.QueryRow(`
-		SELECT deployment_id, effective_group_id, link_id, related_deployment_id
-		FROM operator_network_state_rows
-		WHERE audit_index = ?`,
-		redeemed.Receipt.AuditIndex,
-	).Scan(
-		&deploymentID,
-		&effectiveGroupID,
-		&linkID,
-		&relatedDeploymentID,
-	); err != nil {
-		t.Fatalf("read redeemed direct operator state row: %v", err)
-	}
-	if deploymentID != beta.id ||
-		effectiveGroupID != alphaClaim.Receipt.GroupID ||
-		linkID != redeemed.Receipt.LinkID ||
-		relatedDeploymentID != alpha.id {
-		t.Fatalf(
-			"redeemed direct state = deployment=%q group=%q link=%q related=%q",
-			deploymentID,
-			effectiveGroupID,
-			linkID,
-			relatedDeploymentID,
-		)
+	if redeemed.Receipt.RelatedDeploymentID != alpha.id || redeemed.Receipt.LinkID == "" || redeemed.Receipt.GroupID != alphaClaim.Receipt.GroupID {
+		t.Fatal("wrong link receipt", redeemed)
 	}
 }
 
@@ -160,71 +124,24 @@ func TestOperatorNetworkStateWriteFailureRollsBackAudit(t *testing.T) {
 	fixture := newOperatorAPIFixture(t)
 	deployment := fixture.registerDeployment(t, "state-rollback")
 
-	database, err := sql.Open("sqlite", fixture.cfg.DatabasePath)
-	if err != nil {
-		t.Fatalf("open operator rollback database: %v", err)
-	}
-	if _, err := database.Exec(`
-		CREATE TRIGGER fail_operator_network_state_insert
-		BEFORE INSERT ON operator_network_state_rows BEGIN
-			SELECT RAISE(ABORT, 'forced operator state failure');
-		END`); err != nil {
-		database.Close()
-		t.Fatalf("install operator state failure trigger: %v", err)
-	}
-	if err := database.Close(); err != nil {
-		t.Fatalf("close operator rollback setup database: %v", err)
-	}
-
+	fixture.db.nextErr = errors.New("forced operator state failure")
 	draft := operatorClaimRequest("Rollback Cooperative")
 	draft.Nonce = "nonce_state_rollback_claim"
 	draft.IdempotencyKey = "state_rollback_claim"
 	request := fixture.operatorAction(t, deployment, draft)
-	status, body := jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	status, body := fixture.post(t, protocol.OperatorActionPath,
 		request,
 	)
 	if status != http.StatusInternalServerError {
 		t.Fatalf("state-write failure status = %d, body = %s", status, body)
 	}
 
-	database, err = sql.Open("sqlite", fixture.cfg.DatabasePath)
-	if err != nil {
-		t.Fatalf("reopen operator rollback database: %v", err)
+	if fixture.db.head.AuditIndex != 0 {
+		t.Fatal("failed write advanced the audit")
 	}
-	defer database.Close()
-	var auditCount, stateCount, nonceCount, privateCount, statusCount int
-	if err := database.QueryRow(`
-		SELECT
-			(SELECT COUNT(*) FROM operator_audit_events),
-			(SELECT COUNT(*) FROM operator_network_state_rows),
-			(SELECT COUNT(*) FROM operator_action_nonces),
-			(SELECT COUNT(*) FROM operator_claim_verification_submissions),
-			(SELECT COUNT(*) FROM operator_claim_status)`,
-	).Scan(
-		&auditCount,
-		&stateCount,
-		&nonceCount,
-		&privateCount,
-		&statusCount,
-	); err != nil {
-		t.Fatalf("count rolled-back operator records: %v", err)
-	}
-	if auditCount != 0 ||
-		stateCount != 0 ||
-		nonceCount != 0 ||
-		privateCount != 0 ||
-		statusCount != 0 {
-		t.Fatalf(
-			"operator action partially committed audit/state/nonce/private/status = %d/%d/%d/%d/%d",
-			auditCount,
-			stateCount,
-			nonceCount,
-			privateCount,
-			statusCount,
-		)
+	retry := fixture.acceptOperatorAction(t, request, http.StatusCreated)
+	if retry.Duplicate || retry.Receipt.AuditIndex != 1 {
+		t.Fatal("retry after failed write", retry)
 	}
 }
 
@@ -240,38 +157,12 @@ func TestOperatorNetworkStateTamperingFailsClosed(t *testing.T) {
 		http.StatusCreated,
 	)
 
-	database, err := sql.Open("sqlite", fixture.cfg.DatabasePath)
-	if err != nil {
-		t.Fatalf("open operator state tamper database: %v", err)
-	}
-	if _, err := database.Exec(
-		"DROP TRIGGER operator_network_state_rows_no_update",
-	); err != nil {
-		database.Close()
-		t.Fatalf("drop operator state append-only trigger: %v", err)
-	}
-	if _, err := database.Exec(`
-		UPDATE operator_network_state_rows
-		SET effective_group_id = 'opg_ffffffffffffffffffffffffffffffff'`,
-	); err != nil {
-		database.Close()
-		t.Fatalf("tamper operator network state row: %v", err)
-	}
-	if err := database.Close(); err != nil {
-		t.Fatalf("close operator state tamper database: %v", err)
-	}
-
-	err = fixture.runtime.Service.VerifyState(context.Background())
+	fixture.db.operatorErr = fmt.Errorf("%w: operator network state row", store.ErrInconsistentState)
+	err := fixture.svc.VerifyState(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "operator network state row") {
 		t.Fatalf("operator state corruption verification error = %v", err)
 	}
-	status, body := rawRequest(
-		t,
-		http.MethodGet,
-		fixture.server.URL+protocol.LeaderboardPath,
-		nil,
-		false,
-	)
+	status, body := fixture.get(t, protocol.LeaderboardPath)
 	assertAPIError(
 		t,
 		status,

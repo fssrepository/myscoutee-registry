@@ -2,11 +2,8 @@ package service
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -219,12 +216,9 @@ func (registry *Service) AnnouncementFeed(
 	if err != nil {
 		return protocol.AnnouncementPage{}, err
 	}
-	hasMore := len(entries) > limit
-	if hasMore {
-		entries = entries[:limit]
-	}
 	nextCursor := ""
-	if hasMore && len(entries) > 0 {
+	if len(entries) > limit {
+		entries = entries[:limit]
 		state.AfterSequence = entries[len(entries)-1].Sequence
 		nextCursor, err = registry.encodeAnnouncementCursor(state)
 		if err != nil {
@@ -317,57 +311,25 @@ func (registry *Service) announcementSnapshot(
 func (registry *Service) encodeAnnouncementCursor(
 	cursor announcementCursor,
 ) (string, error) {
-	payload, err := json.Marshal(cursor)
-	if err != nil {
-		return "", fmt.Errorf("encode announcement cursor: %w", err)
-	}
-	signature := registry.signingKey.Sign(announcementCursorMessage(payload))
-	return base64.RawURLEncoding.EncodeToString(payload) + "." +
-		base64.RawURLEncoding.EncodeToString(signature), nil
+	return registry.encodeCursor(cursor, announcementCursorMessage)
 }
 
 func (registry *Service) decodeAnnouncementCursor(
 	value string,
 ) (announcementCursor, error) {
-	if len(value) > 4096 {
-		return announcementCursor{}, requestError(
-			"invalid_cursor",
-			"cursor is malformed",
-		)
-	}
-	payloadText, signatureText, found := strings.Cut(value, ".")
-	if !found || strings.Contains(signatureText, ".") {
-		return announcementCursor{}, requestError(
-			"invalid_cursor",
-			"cursor is malformed",
-		)
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(payloadText)
+	payload, signature, err := splitCursor(value)
 	if err != nil {
-		return announcementCursor{}, requestError(
-			"invalid_cursor",
-			"cursor is malformed",
-		)
+		return announcementCursor{}, err
 	}
-	signature, err := base64.RawURLEncoding.DecodeString(signatureText)
-	if err != nil || !protocol.Verify(
-		registry.signingKey.PublicKey(),
-		announcementCursorMessage(payload),
-		signature,
-	) {
-		return announcementCursor{}, requestError(
-			"invalid_cursor",
-			"cursor signature is invalid",
-		)
+	if !protocol.Verify(registry.signingKey.PublicKey(), announcementCursorMessage(payload), signature) {
+		return announcementCursor{}, requestError("invalid_cursor", "cursor signature is invalid")
 	}
 	var cursor announcementCursor
-	decoder := json.NewDecoder(strings.NewReader(string(payload)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&cursor); err != nil ||
+	if !validCursorPayload(payload, &cursor) ||
 		cursor.Version != 1 ||
 		cursor.SnapshotID != announcementSnapshotID(cursor) ||
-		!validAnnouncementTimestamp(cursor.AsOf) ||
-		!validAnnouncementTimestamp(cursor.CreatedAt) ||
+		!validUTCTimestamp(cursor.AsOf) ||
+		!validUTCTimestamp(cursor.CreatedAt) ||
 		cursor.ThroughSequence < 0 ||
 		cursor.AfterSequence <= 0 ||
 		cursor.AfterSequence > cursor.ThroughSequence ||
@@ -657,7 +619,7 @@ func validateUpdateManifest(
 		)
 	}
 	if manifest.PublishedAt != announcementPublishedAt ||
-		!validAnnouncementTimestamp(manifest.PublishedAt) {
+		!validUTCTimestamp(manifest.PublishedAt) {
 		return requestError(
 			"invalid_request",
 			"update manifest published_at must equal announcement published_at",
@@ -780,35 +742,6 @@ func validateUpdateManifest(
 	return nil
 }
 
-func validateSafeHTTPSURL(name, value string, requireDeb bool) error {
-	if len(value) < 1 || len(value) > 2048 ||
-		protocol.HasCanonicalLineBreak(value) {
-		return requestError("invalid_request", name+" is malformed")
-	}
-	// ParseRequestURI treats a literal # as path or query data. The publication
-	// contract forbids fragment delimiters, including a trailing empty one.
-	parsed, err := url.ParseRequestURI(value)
-	if err != nil ||
-		parsed.Scheme != "https" ||
-		parsed.Host == "" ||
-		parsed.Hostname() == "" ||
-		parsed.User != nil ||
-		strings.ContainsRune(value, '#') ||
-		parsed.Opaque != "" {
-		return requestError(
-			"invalid_request",
-			name+" must be an absolute HTTPS URL without credentials or a fragment",
-		)
-	}
-	if requireDeb && !strings.HasSuffix(strings.ToLower(parsed.Path), ".deb") {
-		return requestError(
-			"invalid_request",
-			name+" must identify a Debian .deb package",
-		)
-	}
-	return nil
-}
-
 func validateAnnouncementHumanText(
 	name string,
 	value string,
@@ -833,7 +766,7 @@ func validateAnnouncementHumanText(
 }
 
 func parseAnnouncementTimestamp(name, value string) (time.Time, error) {
-	if !validAnnouncementTimestamp(value) {
+	if !validUTCTimestamp(value) {
 		return time.Time{}, requestError(
 			"invalid_request",
 			name+" must be an RFC 3339 UTC timestamp ending in Z",
@@ -841,15 +774,6 @@ func parseAnnouncementTimestamp(name, value string) (time.Time, error) {
 	}
 	parsed, _ := time.Parse(time.RFC3339Nano, value)
 	return parsed, nil
-}
-
-func validAnnouncementTimestamp(value string) bool {
-	if !strings.HasSuffix(value, "Z") ||
-		protocol.HasCanonicalLineBreak(value) {
-		return false
-	}
-	parsed, err := time.Parse(time.RFC3339Nano, value)
-	return err == nil && parsed.Location() == time.UTC
 }
 
 func knownAnnouncementKind(value string) bool {

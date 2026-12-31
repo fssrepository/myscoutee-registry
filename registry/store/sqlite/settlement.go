@@ -160,67 +160,27 @@ func settlementSourcesTx(
 	if err != nil {
 		return store.SettlementRecord{}, err
 	}
-	months := make([]store.SettlementTTMMonth, 0, 12)
-	monthlyBasis := make(map[string]int64, 12)
-	for _, source := range revenueSources {
-		month := source.RevenuePeriod[:len("2006-01")]
-		next, ok := checkedRevenueAdd(
-			monthlyBasis[month],
-			source.CommissionBasisMinor,
-		)
-		if !ok {
-			return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
-		}
-		monthlyBasis[month] = next
+	record := store.SettlementRecord{
+		Period:                             input.Period,
+		CurrencyCode:                       input.CurrencyCode,
+		FractionDigits:                     input.FractionDigits,
+		RulesetVersion:                     protocol.SettlementRulesetVersion,
+		ValuationRulesetVersion:            protocol.SettlementValuationRulesetVersion,
+		CommissionRateBasisPoints:          protocol.RevenueCommissionBasisPoints,
+		BaseValuationMultiplierBasisPoints: input.BaseValuationMultiplierBasisPoints,
+		ThroughLedgerIndex:                 boundary.LedgerIndex,
+		ThroughAuditIndex:                  boundary.AuditIndex,
+		ThroughReviewIndex:                 boundary.ReviewIndex,
+		ThroughEligibilityIndex:            boundary.EligibilityIndex,
+		LedgerHeadHash:                     boundary.LedgerHash,
+		AuditHeadHash:                      boundary.AuditHash,
+		ReviewHeadHash:                     boundary.ReviewHash,
+		EligibilityHeadHash:                boundary.EligibilityHash,
+		RevenueSources:                     revenueSources,
 	}
-	var ttmBasis int64
-	for offset := 0; offset < 12; offset++ {
-		month := ttmStart.AddDate(0, offset, 0).Format("2006-01")
-		basis := monthlyBasis[month]
-		pool := protocol.RevenueCommissionMinor(basis)
-		var ok bool
-		ttmBasis, ok = checkedRevenueAdd(ttmBasis, basis)
-		if !ok {
-			return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
-		}
-		months = append(months, store.SettlementTTMMonth{
-			Period:                     month,
-			CommissionBasisMinor:       basis,
-			NetworkCommissionPoolMinor: pool,
-		})
+	if err := calculateSettlementValue(&record, ttmStart); err != nil {
+		return store.SettlementRecord{}, err
 	}
-	ttmPool := protocol.RevenueCommissionMinor(ttmBasis)
-	currentBasis := monthlyBasis[input.Period]
-	currentPool := protocol.RevenueCommissionMinor(currentBasis)
-	earlierAverage, priorAverage, recentAverage := settlementThreeMonthAverages(months)
-	priorGrowth := settlementGrowthBasisPoints(earlierAverage, priorAverage)
-	recentGrowth := settlementGrowthBasisPoints(priorAverage, recentAverage)
-	acceleration := clampInt64(
-		recentGrowth-priorGrowth,
-		protocol.SettlementMinimumAccelerationBasisPoints,
-		protocol.SettlementMaximumAccelerationBasisPoints,
-	)
-	adjustment := clampInt64(
-		recentGrowth/protocol.SettlementAccelerationAdjustmentDivisor+
-			acceleration/protocol.SettlementAccelerationAdjustmentDivisor,
-		protocol.SettlementMinimumValuationAdjustmentBasisPoints,
-		protocol.SettlementMaximumValuationAdjustmentBasisPoints,
-	)
-	effectiveMultiplier, ok := multiplyBasisPoints(
-		input.BaseValuationMultiplierBasisPoints,
-		10_000+adjustment,
-	)
-	if !ok || effectiveMultiplier <= 0 {
-		return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
-	}
-	indicativeValue, ok := multiplyBasisPoints(
-		ttmBasis,
-		effectiveMultiplier,
-	)
-	if !ok {
-		return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
-	}
-
 	fromWeightPeriod := periodStart.AddDate(0, -5, 0).Format("2006-01")
 	weightSources, members, measuredWeight, err := settlementWeightSourcesTx(
 		ctx,
@@ -233,59 +193,116 @@ func settlementSourcesTx(
 	if err != nil {
 		return store.SettlementRecord{}, err
 	}
-	ratios, err := settlementRatios(weightSources, measuredWeight)
+	record.WeightSources, record.BeneficiaryDeployments = weightSources, members
+	record, err = allocateSettlement(record, measuredWeight)
 	if err != nil {
 		return store.SettlementRecord{}, err
-	}
-	allocations, err := allocateSettlementAmounts(
-		ratios,
-		currentPool,
-		indicativeValue,
-	)
-	if err != nil {
-		return store.SettlementRecord{}, err
-	}
-
-	record := store.SettlementRecord{
-		Period:                                  input.Period,
-		CurrencyCode:                            input.CurrencyCode,
-		FractionDigits:                          input.FractionDigits,
-		RulesetVersion:                          protocol.SettlementRulesetVersion,
-		ValuationRulesetVersion:                 protocol.SettlementValuationRulesetVersion,
-		CommissionRateBasisPoints:               protocol.RevenueCommissionBasisPoints,
-		BaseValuationMultiplierBasisPoints:      input.BaseValuationMultiplierBasisPoints,
-		RecentThreeMonthAverageMinor:            recentAverage,
-		PriorThreeMonthAverageMinor:             priorAverage,
-		EarlierThreeMonthAverageMinor:           earlierAverage,
-		RecentGrowthBasisPoints:                 recentGrowth,
-		PriorGrowthBasisPoints:                  priorGrowth,
-		AccelerationBasisPoints:                 acceleration,
-		ValuationAdjustmentBasisPoints:          adjustment,
-		EffectiveValuationMultiplierBasisPoints: effectiveMultiplier,
-		CommissionBasisMinor:                    currentBasis,
-		NetworkCommissionPoolMinor:              currentPool,
-		TTMCommissionBasisMinor:                 ttmBasis,
-		TTMNetworkCommissionPoolMinor:           ttmPool,
-		IndicativeNetworkValueMinor:             indicativeValue,
-		ThroughLedgerIndex:                      boundary.LedgerIndex,
-		ThroughAuditIndex:                       boundary.AuditIndex,
-		ThroughReviewIndex:                      boundary.ReviewIndex,
-		ThroughEligibilityIndex:                 boundary.EligibilityIndex,
-		LedgerHeadHash:                          boundary.LedgerHash,
-		AuditHeadHash:                           boundary.AuditHash,
-		ReviewHeadHash:                          boundary.ReviewHash,
-		EligibilityHeadHash:                     boundary.EligibilityHash,
-		Allocations:                             allocations,
-		RevenueSources:                          revenueSources,
-		TTMMonths:                               months,
-		WeightSources:                           weightSources,
-		BeneficiaryDeployments:                  members,
 	}
 	if !settlementRecordHasSafeMinorAmounts(record) {
 		return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
 	}
 	record.SourceFingerprint = settlementSourceFingerprint(record)
 	return record, nil
+}
+
+// Use the same monthly rounding and growth windows for issuance and replay.
+func calculateSettlementValue(record *store.SettlementRecord, ttmStart time.Time) error {
+	monthlyBasis, err := settlementMonthlyBasis(record.RevenueSources)
+	if err != nil {
+		return err
+	}
+	var ttmBasis int64
+	record.TTMMonths = make([]store.SettlementTTMMonth, 0, 12)
+	for offset := 0; offset < 12; offset++ {
+		month := ttmStart.AddDate(0, offset, 0).Format("2006-01")
+		basis := monthlyBasis[month]
+		pool := protocol.RevenueCommissionMinor(basis)
+		var ok bool
+		ttmBasis, ok = checkedRevenueAdd(ttmBasis, basis)
+		if !ok {
+			return store.ErrRevenueAggregateOverflow
+		}
+		record.TTMMonths = append(record.TTMMonths, store.SettlementTTMMonth{
+			Period:                     month,
+			CommissionBasisMinor:       basis,
+			NetworkCommissionPoolMinor: pool,
+		})
+	}
+	record.CommissionBasisMinor = monthlyBasis[record.Period]
+	record.NetworkCommissionPoolMinor = protocol.RevenueCommissionMinor(
+		record.CommissionBasisMinor,
+	)
+	record.TTMCommissionBasisMinor = ttmBasis
+	record.TTMNetworkCommissionPoolMinor = protocol.RevenueCommissionMinor(
+		ttmBasis,
+	)
+	earlier, prior, recent := settlementThreeMonthAverages(record.TTMMonths)
+	record.EarlierThreeMonthAverageMinor = earlier
+	record.PriorThreeMonthAverageMinor = prior
+	record.RecentThreeMonthAverageMinor = recent
+	record.PriorGrowthBasisPoints = settlementGrowthBasisPoints(earlier, prior)
+	record.RecentGrowthBasisPoints = settlementGrowthBasisPoints(prior, recent)
+	record.AccelerationBasisPoints = clampInt64(
+		record.RecentGrowthBasisPoints-record.PriorGrowthBasisPoints,
+		protocol.SettlementMinimumAccelerationBasisPoints,
+		protocol.SettlementMaximumAccelerationBasisPoints,
+	)
+	record.ValuationAdjustmentBasisPoints = clampInt64(
+		record.RecentGrowthBasisPoints/
+			protocol.SettlementAccelerationAdjustmentDivisor+
+			record.AccelerationBasisPoints/
+				protocol.SettlementAccelerationAdjustmentDivisor,
+		protocol.SettlementMinimumValuationAdjustmentBasisPoints,
+		protocol.SettlementMaximumValuationAdjustmentBasisPoints,
+	)
+	var ok bool
+	record.EffectiveValuationMultiplierBasisPoints, ok = multiplyBasisPoints(
+		record.BaseValuationMultiplierBasisPoints,
+		10_000+record.ValuationAdjustmentBasisPoints,
+	)
+	if !ok || record.EffectiveValuationMultiplierBasisPoints <= 0 {
+		return store.ErrRevenueAggregateOverflow
+	}
+	record.IndicativeNetworkValueMinor, ok = multiplyBasisPoints(
+		record.TTMCommissionBasisMinor,
+		record.EffectiveValuationMultiplierBasisPoints,
+	)
+	if !ok {
+		return store.ErrRevenueAggregateOverflow
+	}
+	return nil
+}
+
+func allocateSettlement(record store.SettlementRecord, measuredWeight int64) (store.SettlementRecord, error) {
+	ratios, err := settlementRatios(record.WeightSources, measuredWeight)
+	if err != nil {
+		return store.SettlementRecord{}, err
+	}
+	record.Allocations, err = allocateSettlementAmounts(
+		ratios,
+		record.NetworkCommissionPoolMinor,
+		record.IndicativeNetworkValueMinor,
+	)
+	return record, err
+}
+
+func settlementMonthlyBasis(sources []store.SettlementRevenueSource) (map[string]int64, error) {
+	monthlyBasis := make(map[string]int64, 12)
+	for _, source := range sources {
+		if !protocol.ValidRevenuePeriod(source.RevenuePeriod) {
+			return nil, store.ErrInconsistentState
+		}
+		month := source.RevenuePeriod[:len("2006-01")]
+		next, ok := checkedRevenueAdd(
+			monthlyBasis[month],
+			source.CommissionBasisMinor,
+		)
+		if !ok {
+			return nil, store.ErrRevenueAggregateOverflow
+		}
+		monthlyBasis[month] = next
+	}
+	return monthlyBasis, nil
 }
 
 func settlementRecordHasSafeMinorAmounts(
@@ -504,15 +521,8 @@ func settlementWeightSourcesTx(
 		weights = append(weights, weight)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, nil, 0, fmt.Errorf(
 			"iterate settlement operator weights: %w",
-			err,
-		)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, nil, 0, fmt.Errorf(
-			"close settlement operator weights: %w",
 			err,
 		)
 	}
@@ -611,15 +621,9 @@ func settlementRatios(
 			ratio:           operatorPool,
 		})
 	}
-	sort.Slice(ratios, func(left, right int) bool {
-		if ratios[left].beneficiaryType == protocol.SettlementBeneficiaryFounder {
-			return true
-		}
-		if ratios[right].beneficiaryType == protocol.SettlementBeneficiaryFounder {
-			return false
-		}
-		return ratios[left].beneficiaryID < ratios[right].beneficiaryID
-	})
+	// The founder is always first. Sort only the remaining beneficiaries.
+	others := ratios[1:]
+	sort.Slice(others, func(left, right int) bool { return others[left].beneficiaryID < others[right].beneficiaryID })
 	return ratios, nil
 }
 
@@ -721,7 +725,7 @@ func settlementGrowthBasisPoints(previous, current int64) int64 {
 	case previous == 0:
 		return protocol.SettlementMaximumGrowthBasisPoints
 	default:
-		difference := big.NewInt(current - previous)
+		difference := new(big.Int).Sub(big.NewInt(current), big.NewInt(previous))
 		scaled := new(big.Int).Mul(difference, big.NewInt(10_000))
 		result := new(big.Int).Quo(scaled, big.NewInt(previous))
 		if !result.IsInt64() {
@@ -1425,6 +1429,10 @@ func (sqliteStore *Store) SettlementHistory(
 	ctx context.Context,
 	query store.SettlementHistoryQuery,
 ) (store.SettlementHistoryPage, error) {
+	capacity, err := pageCapacity(query.Limit)
+	if err != nil {
+		return store.SettlementHistoryPage{}, err
+	}
 	filters := []string{"1 = 1"}
 	arguments := make([]any, 0)
 	if query.Period != "" {
@@ -1494,7 +1502,7 @@ func (sqliteStore *Store) SettlementHistory(
 			err,
 		)
 	}
-	ids := make([]string, 0, query.Limit+1)
+	ids := make([]string, 0, capacity+1)
 	for rows.Next() {
 		var settlementID string
 		if err := rows.Scan(&settlementID); err != nil {
@@ -1507,15 +1515,8 @@ func (sqliteStore *Store) SettlementHistory(
 		ids = append(ids, settlementID)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return store.SettlementHistoryPage{}, fmt.Errorf(
 			"iterate settlement history IDs: %w",
-			err,
-		)
-	}
-	if err := rows.Close(); err != nil {
-		return store.SettlementHistoryPage{}, fmt.Errorf(
-			"close settlement history IDs: %w",
 			err,
 		)
 	}
@@ -1526,7 +1527,7 @@ func (sqliteStore *Store) SettlementHistory(
 	page := store.SettlementHistoryPage{
 		Items: make([]protocol.SettlementHistoryItem, 0),
 	}
-	for _, settlementID := range ids {
+	for i, settlementID := range ids {
 		record, err := settlementByIDQuery(ctx, sqliteStore.db, settlementID)
 		if err != nil {
 			return store.SettlementHistoryPage{}, err
@@ -1577,18 +1578,10 @@ func (sqliteStore *Store) SettlementHistory(
 				AcceptedAt:                              record.AcceptedAt,
 			})
 		}
-	}
-	if hasMore && len(ids) > 0 {
-		last, err := settlementByIDQuery(
-			ctx,
-			sqliteStore.db,
-			ids[len(ids)-1],
-		)
-		if err != nil {
-			return store.SettlementHistoryPage{}, err
+		if hasMore && i == len(ids)-1 {
+			page.NextAfterPeriod = record.Period
+			page.NextAfterSettlementID = record.SettlementID
 		}
-		page.NextAfterPeriod = last.Period
-		page.NextAfterSettlementID = last.SettlementID
 	}
 	return page, nil
 }

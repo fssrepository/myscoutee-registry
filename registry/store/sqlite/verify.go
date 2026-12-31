@@ -11,18 +11,7 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 )
 
-func (sqliteStore *Store) VerifyLedger(ctx context.Context) error {
-	var registryScope string
-	if err := sqliteStore.db.QueryRowContext(ctx, `
-		SELECT registry_scope
-		FROM registry_identity
-		WHERE singleton = 1`).Scan(&registryScope); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("verify ledger identity: registry identity is missing")
-		}
-		return fmt.Errorf("read ledger registry scope: %w", err)
-	}
-	rows, err := sqliteStore.db.QueryContext(ctx, `
+const ledgerEntrySelect = `
 		SELECT
 			protocol_version,
 			registry_scope,
@@ -38,8 +27,41 @@ func (sqliteStore *Store) VerifyLedger(ctx context.Context) error {
 			previous_entry_hash,
 			entry_hash,
 			accepted_at
-		FROM ledger_entries
-		ORDER BY ledger_index`)
+		FROM ledger_entries`
+
+func scanLedgerEntry(scanner rowScanner) (protocol.LedgerEntry, error) {
+	var entry protocol.LedgerEntry
+	err := scanner.Scan(
+		&entry.ProtocolVersion,
+		&entry.RegistryScope,
+		&entry.LedgerIndex,
+		&entry.EntryType,
+		&entry.DeploymentID,
+		&entry.BatchID,
+		&entry.Kind,
+		&entry.Period,
+		&entry.RulesetVersion,
+		&entry.QualifiedMAUCount,
+		&entry.BatchHash,
+		&entry.PreviousEntryHash,
+		&entry.EntryHash,
+		&entry.AcceptedAt,
+	)
+	return entry, err
+}
+
+func (sqliteStore *Store) VerifyLedger(ctx context.Context) error {
+	var registryScope string
+	if err := sqliteStore.db.QueryRowContext(ctx, `
+		SELECT registry_scope
+		FROM registry_identity
+		WHERE singleton = 1`).Scan(&registryScope); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("verify ledger identity: registry identity is missing")
+		}
+		return fmt.Errorf("read ledger registry scope: %w", err)
+	}
+	rows, err := sqliteStore.db.QueryContext(ctx, ledgerEntrySelect+" ORDER BY ledger_index")
 	if err != nil {
 		return fmt.Errorf("read ledger chain: %w", err)
 	}
@@ -49,23 +71,8 @@ func (sqliteStore *Store) VerifyLedger(ctx context.Context) error {
 	previousHash := protocol.ZeroHash
 	var previousAcceptedAt time.Time
 	for rows.Next() {
-		var entry protocol.LedgerEntry
-		if err := rows.Scan(
-			&entry.ProtocolVersion,
-			&entry.RegistryScope,
-			&entry.LedgerIndex,
-			&entry.EntryType,
-			&entry.DeploymentID,
-			&entry.BatchID,
-			&entry.Kind,
-			&entry.Period,
-			&entry.RulesetVersion,
-			&entry.QualifiedMAUCount,
-			&entry.BatchHash,
-			&entry.PreviousEntryHash,
-			&entry.EntryHash,
-			&entry.AcceptedAt,
-		); err != nil {
+		entry, err := scanLedgerEntry(rows)
+		if err != nil {
 			return fmt.Errorf("scan ledger entry: %w", err)
 		}
 		if entry.LedgerIndex != expectedIndex {
@@ -127,6 +134,7 @@ func (sqliteStore *Store) VerifyLedgerWeightRows(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read ledger weight rows: %w", err)
 	}
+	defer rows.Close()
 
 	for rows.Next() {
 		var (
@@ -172,13 +180,11 @@ func (sqliteStore *Store) VerifyLedgerWeightRows(ctx context.Context) error {
 			&rowSourceEntryHash,
 			&batchRevision,
 		); err != nil {
-			rows.Close()
 			return fmt.Errorf("scan ledger weight row: %w", err)
 		}
 		if entryType == protocol.RevenueEntryType ||
 			entryType == protocol.SettlementEntryType {
 			if rowLedgerIndex.Valid {
-				rows.Close()
 				return fmt.Errorf(
 					"non-MAU ledger entry %d unexpectedly has a weight row",
 					ledgerIndex,
@@ -188,7 +194,6 @@ func (sqliteStore *Store) VerifyLedgerWeightRows(ctx context.Context) error {
 		}
 		if entryType != protocol.InstallationEntryType &&
 			entryType != protocol.QualifiedMAUEntryType {
-			rows.Close()
 			return fmt.Errorf(
 				"ledger entry %d has unsupported type %q",
 				ledgerIndex,
@@ -196,11 +201,9 @@ func (sqliteStore *Store) VerifyLedgerWeightRows(ctx context.Context) error {
 			)
 		}
 		if !rowLedgerIndex.Valid {
-			rows.Close()
 			return fmt.Errorf("ledger entry %d has no matching ledger weight row", ledgerIndex)
 		}
 		if rowLedgerIndex.Int64 != ledgerIndex {
-			rows.Close()
 			return fmt.Errorf(
 				"ledger weight row %d has ledger index %d",
 				ledgerIndex,
@@ -208,49 +211,36 @@ func (sqliteStore *Store) VerifyLedgerWeightRows(ctx context.Context) error {
 			)
 		}
 		if !rowDeploymentID.Valid || rowDeploymentID.String != deploymentID {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched deployment ID", ledgerIndex)
 		}
 		if !rowPeriod.Valid || rowPeriod.String != period {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched period", ledgerIndex)
 		}
 		if !rowRevision.Valid || !batchRevision.Valid ||
 			rowRevision.Int64 != batchRevision.Int64 {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched revision", ledgerIndex)
 		}
 		if !rowRulesetVersion.Valid || rowRulesetVersion.String != rulesetVersion {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched ruleset version", ledgerIndex)
 		}
 		if !rowQualifiedMAUCount.Valid || rowQualifiedMAUCount.Int64 != qualifiedMAUCount {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched qualified MAU count", ledgerIndex)
 		}
 		if !rowWeightNumerator.Valid || rowWeightNumerator.Int64 != qualifiedMAUCount {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched weight numerator", ledgerIndex)
 		}
 		if !rowWeightDenominator.Valid || rowWeightDenominator.Int64 != 1 {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched weight denominator", ledgerIndex)
 		}
 		if !rowAcceptedAt.Valid || rowAcceptedAt.String != acceptedAt {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched accepted_at", ledgerIndex)
 		}
 		if !rowSourceEntryHash.Valid || rowSourceEntryHash.String != entryHash {
-			rows.Close()
 			return fmt.Errorf("ledger weight row %d has a mismatched source entry hash", ledgerIndex)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return fmt.Errorf("iterate ledger weight rows: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close ledger-weight rows: %w", err)
 	}
 
 	var extraLedgerIndex int64

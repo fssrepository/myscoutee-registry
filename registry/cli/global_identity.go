@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/app"
 	"github.com/fssrepository/myscoutee-registry/registry/config"
@@ -16,11 +17,11 @@ import (
 )
 
 type globalIdentityKeyRotationOutput struct {
-	KeyVersion  int64  `json:"key_version"`
-	Suite       string `json:"suite"`
-	PublicKey   string `json:"public_key"`
-	ActivatedAt string `json:"activated_at"`
-	RestartRequired bool `json:"restart_required"`
+	KeyVersion      int64  `json:"key_version"`
+	Suite           string `json:"suite"`
+	PublicKey       string `json:"public_key"`
+	ActivatedAt     string `json:"activated_at"`
+	RestartRequired bool   `json:"restart_required"`
 }
 
 func runRotateGlobalIdentityKey(
@@ -54,26 +55,26 @@ func runRotateGlobalIdentityKey(
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
-	runtime, err := app.BootstrapExisting(ctx, cfg, app.Options{
-		Logger: logger,
-	})
+	return rotateGlobalIdentityKey(stdout, func() (io.Closer, error) {
+		return app.BootstrapExisting(context.Background(), cfg, app.Options{Logger: logger})
+	}, cfg.GlobalIdentityVOPRFKeyRingPath, globalidentity.Rotate)
+}
+
+func rotateGlobalIdentityKey(stdout io.Writer, open func() (io.Closer, error),
+	path string, rotate func(string, func() time.Time) (globalidentity.PublicKey, error),
+) error {
+	runtime, err := open()
 	if err != nil {
 		return fmt.Errorf("verify registry before VOPRF rotation: %w", err)
 	}
 	if err := runtime.Close(); err != nil {
 		return fmt.Errorf("close verified registry before VOPRF rotation: %w", err)
 	}
-	key, err := globalidentity.Rotate(
-		cfg.GlobalIdentityVOPRFKeyRingPath,
-		nil,
-	)
+	key, err := rotate(path, nil)
 	if err != nil {
 		return fmt.Errorf("rotate global identity VOPRF key: %w", err)
 	}
-	runtime, err = app.BootstrapExisting(ctx, cfg, app.Options{
-		Logger: logger,
-	})
+	runtime, err = open()
 	if err != nil {
 		return fmt.Errorf(
 			"persist and verify rotated VOPRF public metadata: %w",
@@ -84,15 +85,15 @@ func runRotateGlobalIdentityKey(
 		return fmt.Errorf("close registry after VOPRF rotation: %w", err)
 	}
 	return writeCLIJSON(stdout, globalIdentityKeyRotationOutput{
-		KeyVersion:  key.Version,
-		Suite:       key.Suite,
-		PublicKey:   base64.StdEncoding.EncodeToString(key.PublicKey),
-		ActivatedAt: key.ActivatedAt,
+		KeyVersion:      key.Version,
+		Suite:           key.Suite,
+		PublicKey:       base64.StdEncoding.EncodeToString(key.PublicKey),
+		ActivatedAt:     key.ActivatedAt,
 		RestartRequired: true,
 	})
 }
 
-func runGlobalIdentityDedup(
+func (commands registryCommands) runGlobalIdentityDedup(
 	args []string,
 	stdout io.Writer,
 ) error {
@@ -125,7 +126,7 @@ func runGlobalIdentityDedup(
 		flags.Usage()
 		return errors.New("global-identity-dedup requires --period")
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {

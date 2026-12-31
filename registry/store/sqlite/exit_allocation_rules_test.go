@@ -198,3 +198,8 @@ func TestAllocationReplaysRequireTheSameOrderedSourcesAndAmounts(t *testing.T) {
 		t.Fatal("unexpected completion")
 	}
 }
+
+func validExitAllocationConservation(record store.ExitAllocationRecord) bool {
+	currencies, err := deriveExitAllocationCurrencies(record.SettlementSources, record.BeneficiaryType, record.BeneficiaryID)
+	return err == nil && equalExitAllocationCurrencies(record.CurrencyAllocations, currencies)
+}

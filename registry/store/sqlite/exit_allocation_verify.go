@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
-	"reflect"
 	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
@@ -17,6 +16,9 @@ func (sqliteStore *Store) VerifyExitAllocations(
 	registryKeyID string,
 	registryScope string,
 ) error {
+	if len(registryPublicKey) != ed25519.PublicKeySize {
+		return inconsistentMessage("exit allocation verification has an invalid registry public key")
+	}
 	tx, err := sqliteStore.db.BeginTx(ctx, nil)
 	if err != nil {
 		return inconsistent("begin final exit allocation verification", err)
@@ -42,10 +44,7 @@ func (sqliteStore *Store) VerifyExitAllocations(
 	if err != nil {
 		return err
 	}
-	if err := verifyExitAllocationStateRows(ctx, tx, states); err != nil {
-		return err
-	}
-	return nil
+	return verifyEventStates(ctx, tx, "final exit allocation", exitAllocationStateSelect, scanExitAllocationState, states)
 }
 
 func verifiedExitAllocationRecords(
@@ -54,31 +53,9 @@ func verifiedExitAllocationRecords(
 	registryKeyID string,
 	registryScope string,
 ) (map[string]store.ExitAllocationRecord, error) {
-	rows, err := tx.QueryContext(
-		ctx,
-		exitAllocationRecordSelect+" ORDER BY allocation_id",
-	)
+	baseRecords, err := readAuditRows(ctx, tx, "final exit allocation records", exitAllocationRecordSelect+" ORDER BY allocation_id", scanExitAllocationRecord)
 	if err != nil {
-		return nil, inconsistent("read final exit allocation records", err)
-	}
-	baseRecords := make([]store.ExitAllocationRecord, 0)
-	for rows.Next() {
-		record, scanErr := scanExitAllocationRecord(rows)
-		if scanErr != nil {
-			rows.Close()
-			return nil, inconsistent(
-				"scan final exit allocation record",
-				scanErr,
-			)
-		}
-		baseRecords = append(baseRecords, record)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, inconsistent("iterate final exit allocation records", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent("close final exit allocation records", err)
+		return nil, err
 	}
 	records := make(map[string]store.ExitAllocationRecord)
 	for _, baseRecord := range baseRecords {
@@ -178,6 +155,7 @@ func verifiedExitAllocationRecords(
 				ctx,
 				tx,
 				store.ExitReview{Record: exitRecord},
+				record.CreatedAt,
 				record.BeneficiaryType,
 				record.BeneficiaryID,
 			)
@@ -189,8 +167,7 @@ func verifiedExitAllocationRecords(
 			!equalExitAllocationCurrencies(
 				record.CurrencyAllocations,
 				expectedCurrencies,
-			) ||
-			!validExitAllocationConservation(record) {
+			) {
 			return nil, inconsistentMessage(
 				"final exit allocation %s does not reproduce its frozen settlement sources",
 				record.AllocationID,
@@ -263,65 +240,6 @@ func validExitAllocationRecordMetadata(
 	default:
 		return false
 	}
-}
-
-func validExitAllocationConservation(
-	record store.ExitAllocationRecord,
-) bool {
-	totals := make(map[string]int64)
-	fractions := make(map[string]int64)
-	for index, source := range record.SettlementSources {
-		if source.BoundaryOrder != int64(index) ||
-			!validHexID(source.SettlementID, "stl_", 32) ||
-			!validExitAllocationCurrencyCode(source.CurrencyCode) ||
-			source.FractionDigits < 0 ||
-			source.FractionDigits > 9 ||
-			source.Revision < 1 ||
-			source.LedgerIndex < 1 ||
-			!protocol.IsDigest(source.SettlementHash) ||
-			!protocol.IsDigest(source.SourceFingerprint) ||
-			!protocol.IsDigest(source.SettlementAllocationHash) ||
-			!protocol.SettlementMinorAmountIsSafe(
-				source.DistributableMinor,
-			) {
-			return false
-		}
-		fraction, exists := fractions[source.CurrencyCode]
-		if exists && fraction != source.FractionDigits {
-			return false
-		}
-		fractions[source.CurrencyCode] = source.FractionDigits
-		current := totals[source.CurrencyCode]
-		if current >
-			protocol.SettlementMaximumSafeMinor-source.DistributableMinor {
-			return false
-		}
-		totals[source.CurrencyCode] =
-			current + source.DistributableMinor
-	}
-	if len(totals) != len(record.CurrencyAllocations) {
-		return false
-	}
-	previousCode := ""
-	for index, allocation := range record.CurrencyAllocations {
-		total, exists := totals[allocation.CurrencyCode]
-		if allocation.AllocationOrder != int64(index) ||
-			!exists ||
-			(index > 0 && allocation.CurrencyCode <= previousCode) ||
-			allocation.FractionDigits !=
-				fractions[allocation.CurrencyCode] ||
-			allocation.DistributableMinor != total ||
-			allocation.AllocatedMinor != total ||
-			allocation.BeneficiaryType != record.BeneficiaryType ||
-			allocation.BeneficiaryID != record.BeneficiaryID ||
-			!protocol.SettlementMinorAmountIsSafe(
-				allocation.AllocatedMinor,
-			) {
-			return false
-		}
-		previousCode = allocation.CurrencyCode
-	}
-	return true
 }
 
 func validExitAllocationCurrencyCode(value string) bool {
@@ -490,7 +408,7 @@ func verifiedExitAllocationEvents(
 	registryPublicKey ed25519.PublicKey,
 	registryKeyID string,
 	registryScope string,
-) (map[int64]exitAllocationState, error) {
+) ([]exitAllocationState, error) {
 	rows, err := tx.QueryContext(
 		ctx,
 		exitAllocationEventSelect+" ORDER BY event_index",
@@ -499,9 +417,8 @@ func verifiedExitAllocationEvents(
 		return nil, inconsistent("read final exit allocation event chain", err)
 	}
 	defer rows.Close()
-	states := make(map[int64]exitAllocationState)
+	states := make([]exitAllocationState, 0, len(records))
 	latest := make(map[string]store.ExitAllocationEvent)
-	eventCounts := make(map[string]int)
 	seenIdempotency := make(map[string]bool)
 	expectedIndex := int64(1)
 	previousHash := protocol.ExitAllocationZeroHash
@@ -598,15 +515,9 @@ func verifiedExitAllocationEvents(
 				event.EventIndex,
 			)
 		}
-		eventCounts[event.AllocationID]++
-		if eventCounts[event.AllocationID] > 2 {
-			return nil, inconsistentMessage(
-				"final exit allocation %s has too many events",
-				event.AllocationID,
-			)
-		}
-		states[event.EventIndex] =
-			exitAllocationStateFromEvent(record, event)
+		// A create requires no prior event and only a recorded allocation
+		// can be verified. No transition can follow the final verification.
+		states = append(states, exitAllocationStateFromEvent(record, event))
 		latest[event.AllocationID] = event
 		seenIdempotency[event.IdempotencyKey] = true
 		expectedIndex++
@@ -617,7 +528,7 @@ func verifiedExitAllocationEvents(
 		return nil, inconsistent("iterate final exit allocation event chain", err)
 	}
 	for allocationID := range records {
-		if eventCounts[allocationID] < 1 {
+		if _, exists := latest[allocationID]; !exists {
 			return nil, inconsistentMessage(
 				"final exit allocation %s has no create event",
 				allocationID,
@@ -625,45 +536,4 @@ func verifiedExitAllocationEvents(
 		}
 	}
 	return states, nil
-}
-
-func verifyExitAllocationStateRows(
-	ctx context.Context,
-	tx *sql.Tx,
-	expected map[int64]exitAllocationState,
-) error {
-	rows, err := tx.QueryContext(
-		ctx,
-		exitAllocationStateSelect+" ORDER BY event_index",
-	)
-	if err != nil {
-		return inconsistent("read final exit allocation query rows", err)
-	}
-	defer rows.Close()
-	count := 0
-	for rows.Next() {
-		actual, err := scanExitAllocationState(rows)
-		if err != nil {
-			return inconsistent("scan final exit allocation query row", err)
-		}
-		want, exists := expected[actual.EventIndex]
-		if !exists || !reflect.DeepEqual(actual, want) {
-			return inconsistentMessage(
-				"final exit allocation query row %d does not match its event",
-				actual.EventIndex,
-			)
-		}
-		count++
-	}
-	if err := rows.Err(); err != nil {
-		return inconsistent("iterate final exit allocation query rows", err)
-	}
-	if count != len(expected) {
-		return inconsistentMessage(
-			"final exit allocation query row count is %d, expected %d",
-			count,
-			len(expected),
-		)
-	}
-	return nil
 }

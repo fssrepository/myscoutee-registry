@@ -11,7 +11,7 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 )
 
-func runCreateExitAllocation(args []string, stdout io.Writer) error {
+func (commands registryCommands) runCreateExitAllocation(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("create-exit-allocation", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	exitReviewID := flags.String(
@@ -121,7 +121,7 @@ func runCreateExitAllocation(args []string, stdout io.Writer) error {
 			)
 		}
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -148,7 +148,7 @@ func runCreateExitAllocation(args []string, stdout io.Writer) error {
 	})
 }
 
-func runVerifyExitAllocation(args []string, stdout io.Writer) error {
+func (commands registryCommands) runVerifyExitAllocation(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("verify-exit-allocation", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	allocationID := flags.String(
@@ -201,7 +201,7 @@ func runVerifyExitAllocation(args []string, stdout io.Writer) error {
 			"verify-exit-allocation requires every documented argument",
 		)
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -222,7 +222,7 @@ func runVerifyExitAllocation(args []string, stdout io.Writer) error {
 	})
 }
 
-func runShowExitAllocation(args []string, stdout io.Writer) error {
+func (commands registryCommands) runShowExitAllocation(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("show-exit-allocation", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	allocationID := flags.String(
@@ -245,7 +245,7 @@ func runShowExitAllocation(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("show-exit-allocation requires --allocation-id")
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -257,7 +257,7 @@ func runShowExitAllocation(args []string, stdout io.Writer) error {
 	})
 }
 
-func runListExitAllocations(args []string, stdout io.Writer) error {
+func (commands registryCommands) runListExitAllocations(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("list-exit-allocations", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	status := flags.String(
@@ -287,7 +287,7 @@ func runListExitAllocations(args []string, stdout io.Writer) error {
 	if err != nil || help {
 		return err
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {

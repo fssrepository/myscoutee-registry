@@ -25,113 +25,127 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 )
 
+type registryCommands func(func(context.Context, *service.Service) error) error
+
 // Main runs the registry command and exits with status 1 on failure.
 func Main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	var err error
-	if len(os.Args) == 2 && os.Args[1] == "version" {
-		err = runVersion(os.Stdout)
-	} else if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
-		err = runHealthcheck()
-	} else if len(os.Args) == 2 && os.Args[1] == "initialize" {
-		err = runInitialize(logger)
-	} else if len(os.Args) == 2 && os.Args[1] == "start-demo" {
-		err = runDemoServer(logger)
-	} else if len(os.Args) >= 2 && os.Args[1] == "publish-announcement" {
-		err = runPublishAnnouncement(
-			os.Args[2:],
-			os.Stdin,
-			os.Stdout,
+	runCLI(os.Args, os.Stdin, os.Stdout, os.Exit)
+}
+
+func runCLI(args []string, stdin io.Reader, stdout io.Writer, exit func(int)) {
+	logger := slog.New(slog.NewJSONHandler(stdout, nil))
+	if err := dispatch(args, stdin, stdout, logger); err != nil {
+		logger.Error("registry stopped", "error", err)
+		exit(1)
+	}
+}
+
+func dispatch(args []string, stdin io.Reader, stdout io.Writer, logger *slog.Logger) error {
+	if len(args) <= 1 {
+		return runServer(logger)
+	}
+	if len(args) == 2 {
+		switch args[1] {
+		case "version":
+			return runVersion(stdout)
+		case "healthcheck":
+			return runHealthcheck()
+		case "initialize":
+			return runInitialize(logger)
+		case "start-demo":
+			return runDemoServer(logger)
+		}
+	}
+	commands := registryCommands(withRegistryService)
+	reviews := reviewCommands(localReviews)
+	switch args[1] {
+	case "publish-announcement":
+		return runPublishAnnouncement(
+			args[2:],
+			stdin,
+			stdout,
 		)
-	} else if len(os.Args) >= 2 && os.Args[1] == "list-operator-claims" {
-		err = runListOperatorClaims(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "show-operator-claim" {
-		err = runShowOperatorClaim(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "approve-operator-claim" {
-		err = runApproveOperatorClaim(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "reject-operator-claim" {
-		err = runRejectOperatorClaim(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "suspend-operator-claim" {
-		err = runSuspendOperatorClaim(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "reinstate-operator-claim" {
-		err = runReinstateOperatorClaim(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "list-registry-cases" {
-		err = runListRegistryCases(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "show-registry-case" {
-		err = runShowRegistryCase(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "flag-registry-case" {
-		err = runFlagRegistryCase(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "clear-registry-case" {
-		err = runClearRegistryCase(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "freeze-exit-review" {
-		err = runFreezeExitReview(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "decide-exit-review" {
-		err = runDecideExitReview(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "dispute-exit-review" {
-		err = runDisputeExitReview(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "withdraw-exit-review" {
-		err = runWithdrawExitReview(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "list-exit-reviews" {
-		err = runListExitReviews(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "show-exit-review" {
-		err = runShowExitReview(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "prepare-ownership-transfer" {
-		err = runPrepareOwnershipTransfer(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "decide-ownership-transfer" {
-		err = runDecideOwnershipTransfer(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "cancel-ownership-transfer" {
-		err = runCancelOwnershipTransfer(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "complete-ownership-transfer" {
-		err = runCompleteOwnershipTransfer(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "list-ownership-transfers" {
-		err = runListOwnershipTransfers(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "show-ownership-transfer" {
-		err = runShowOwnershipTransfer(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "create-exit-allocation" {
-		err = runCreateExitAllocation(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "verify-exit-allocation" {
-		err = runVerifyExitAllocation(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "list-exit-allocations" {
-		err = runListExitAllocations(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "show-exit-allocation" {
-		err = runShowExitAllocation(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "leaderboard" {
-		err = runLeaderboard(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "revenue" {
-		err = runRevenue(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 &&
-		os.Args[1] == "global-identity-dedup" {
-		err = runGlobalIdentityDedup(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 &&
-		os.Args[1] == "rotate-global-identity-key" {
-		err = runRotateGlobalIdentityKey(
-			os.Args[2:],
-			os.Stdout,
+	case "list-operator-claims":
+		return reviews.runListOperatorClaims(args[2:], stdout)
+	case "show-operator-claim":
+		return reviews.runShowOperatorClaim(args[2:], stdout)
+	case "approve-operator-claim":
+		return reviews.runApproveOperatorClaim(args[2:], stdout)
+	case "reject-operator-claim":
+		return reviews.runRejectOperatorClaim(args[2:], stdout)
+	case "suspend-operator-claim":
+		return commands.runSuspendOperatorClaim(args[2:], stdout)
+	case "reinstate-operator-claim":
+		return commands.runReinstateOperatorClaim(args[2:], stdout)
+	case "list-registry-cases":
+		return reviews.runListRegistryCases(args[2:], stdout)
+	case "show-registry-case":
+		return reviews.runShowRegistryCase(args[2:], stdout)
+	case "flag-registry-case":
+		return reviews.runFlagRegistryCase(args[2:], stdout)
+	case "clear-registry-case":
+		return reviews.runClearRegistryCase(args[2:], stdout)
+	case "freeze-exit-review":
+		return commands.runFreezeExitReview(args[2:], stdout)
+	case "decide-exit-review":
+		return commands.runDecideExitReview(args[2:], stdout)
+	case "dispute-exit-review":
+		return commands.runDisputeExitReview(args[2:], stdout)
+	case "withdraw-exit-review":
+		return commands.runWithdrawExitReview(args[2:], stdout)
+	case "list-exit-reviews":
+		return commands.runListExitReviews(args[2:], stdout)
+	case "show-exit-review":
+		return commands.runShowExitReview(args[2:], stdout)
+	case "prepare-ownership-transfer":
+		return commands.runPrepareOwnershipTransfer(args[2:], stdout)
+	case "decide-ownership-transfer":
+		return commands.runDecideOwnershipTransfer(args[2:], stdout)
+	case "cancel-ownership-transfer":
+		return commands.runCancelOwnershipTransfer(args[2:], stdout)
+	case "complete-ownership-transfer":
+		return commands.runCompleteOwnershipTransfer(args[2:], stdout)
+	case "list-ownership-transfers":
+		return commands.runListOwnershipTransfers(args[2:], stdout)
+	case "show-ownership-transfer":
+		return commands.runShowOwnershipTransfer(args[2:], stdout)
+	case "create-exit-allocation":
+		return commands.runCreateExitAllocation(args[2:], stdout)
+	case "verify-exit-allocation":
+		return commands.runVerifyExitAllocation(args[2:], stdout)
+	case "list-exit-allocations":
+		return commands.runListExitAllocations(args[2:], stdout)
+	case "show-exit-allocation":
+		return commands.runShowExitAllocation(args[2:], stdout)
+	case "leaderboard":
+		return reviews.runLeaderboard(args[2:], stdout)
+	case "revenue":
+		return commands.runRevenue(args[2:], stdout)
+	case "global-identity-dedup":
+		return commands.runGlobalIdentityDedup(args[2:], stdout)
+	case "rotate-global-identity-key":
+		return runRotateGlobalIdentityKey(
+			args[2:],
+			stdout,
 			logger,
 		)
-	} else if len(os.Args) >= 2 && os.Args[1] == "calculate-settlement" {
-		err = runCalculateSettlement(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "settlements" {
-		err = runSettlements(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "merkle-proof" {
-		err = runMerkleProof(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "merkle-consistency" {
-		err = runMerkleConsistency(os.Args[2:], os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "verify-merkle-proof" {
-		err = runVerifyMerkleProof(os.Args[2:], os.Stdin, os.Stdout)
-	} else if len(os.Args) >= 2 && os.Args[1] == "verify-merkle-consistency" {
-		err = runVerifyMerkleConsistency(os.Args[2:], os.Stdin, os.Stdout)
-	} else if len(os.Args) != 1 {
-		err = fmt.Errorf(
+	case "calculate-settlement":
+		return commands.runCalculateSettlement(args[2:], stdout)
+	case "settlements":
+		return commands.runSettlements(args[2:], stdout)
+	case "merkle-proof":
+		return commands.runMerkleProof(args[2:], stdout)
+	case "merkle-consistency":
+		return commands.runMerkleConsistency(args[2:], stdout)
+	case "verify-merkle-proof":
+		return runVerifyMerkleProof(args[2:], stdin, stdout)
+	case "verify-merkle-consistency":
+		return runVerifyMerkleConsistency(args[2:], stdin, stdout)
+	default:
+		return fmt.Errorf(
 			"usage: %s [version|healthcheck|initialize|start-demo|publish-announcement|list-operator-claims|show-operator-claim|approve-operator-claim|reject-operator-claim|suspend-operator-claim|reinstate-operator-claim|list-registry-cases|show-registry-case|flag-registry-case|clear-registry-case|freeze-exit-review|decide-exit-review|dispute-exit-review|withdraw-exit-review|list-exit-reviews|show-exit-review|prepare-ownership-transfer|decide-ownership-transfer|cancel-ownership-transfer|complete-ownership-transfer|list-ownership-transfers|show-ownership-transfer|create-exit-allocation|verify-exit-allocation|list-exit-allocations|show-exit-allocation|leaderboard|revenue|global-identity-dedup|rotate-global-identity-key|calculate-settlement|settlements|merkle-proof|merkle-consistency|verify-merkle-proof|verify-merkle-consistency]",
-			os.Args[0],
+			args[0],
 		)
-	} else {
-		err = runServer(logger)
-	}
-	if err != nil {
-		logger.Error("registry stopped", "error", err)
-		os.Exit(1)
 	}
 }
 
@@ -147,7 +161,7 @@ func runVersion(stdout io.Writer) error {
 	})
 }
 
-func runRevenue(args []string, stdout io.Writer) error {
+func (commands registryCommands) runRevenue(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("revenue", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	period := flags.String(
@@ -201,7 +215,7 @@ func runRevenue(args []string, stdout io.Writer) error {
 			"revenue --deployment-id and --group-id are mutually exclusive",
 		)
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -219,7 +233,7 @@ func runRevenue(args []string, stdout io.Writer) error {
 	})
 }
 
-func runListOperatorClaims(args []string, stdout io.Writer) error {
+func (run reviewCommands) runListOperatorClaims(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("list-operator-claims", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	status := flags.String(
@@ -248,9 +262,9 @@ func runListOperatorClaims(args []string, stdout io.Writer) error {
 	if help {
 		return nil
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		page, err := registryService.OperatorClaimsForReview(
 			ctx,
@@ -265,7 +279,7 @@ func runListOperatorClaims(args []string, stdout io.Writer) error {
 	})
 }
 
-func runShowOperatorClaim(args []string, stdout io.Writer) error {
+func (run reviewCommands) runShowOperatorClaim(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("show-operator-claim", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	deploymentID := flags.String("deployment-id", "", "exact deployment ID")
@@ -291,9 +305,9 @@ func runShowOperatorClaim(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("show-operator-claim requires --deployment-id")
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		detail, err := registryService.OperatorClaimForReview(ctx, *deploymentID)
 		if err != nil {
@@ -303,7 +317,7 @@ func runShowOperatorClaim(args []string, stdout io.Writer) error {
 	})
 }
 
-func runApproveOperatorClaim(args []string, stdout io.Writer) error {
+func (run reviewCommands) runApproveOperatorClaim(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("approve-operator-claim", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	deploymentID := flags.String("deployment-id", "", "exact deployment ID from show")
@@ -353,9 +367,9 @@ func runApproveOperatorClaim(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("approve-operator-claim requires every documented argument")
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		result, err := registryService.ApproveOperatorClaim(
 			ctx,
@@ -376,7 +390,7 @@ func runApproveOperatorClaim(args []string, stdout io.Writer) error {
 	})
 }
 
-func runLeaderboard(args []string, stdout io.Writer) error {
+func (run reviewCommands) runLeaderboard(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("leaderboard", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	view := flags.String("view", "claimed", "founder, claimed, or unclaimed")
@@ -416,9 +430,9 @@ func runLeaderboard(args []string, stdout io.Writer) error {
 	if *groupID != "" && viewExplicit {
 		return errors.New("leaderboard --group-id cannot be combined with --view")
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		if *groupID != "" {
 			page, err := registryService.LeaderboardDeployments(
@@ -461,6 +475,8 @@ func parseCLIFlags(flags *flag.FlagSet, args []string) (bool, error) {
 	return false, nil
 }
 
+type openRuntime func(context.Context, config.Config, app.Options) (*app.Runtime, error)
+
 func withRegistryService(
 	operation func(context.Context, *service.Service) error,
 ) error {
@@ -468,9 +484,13 @@ func withRegistryService(
 	if err != nil {
 		return err
 	}
+	return runLocal(cfg, app.BootstrapExisting, operation)
+}
+
+func runLocal(cfg config.Config, open openRuntime, operation func(context.Context, *service.Service) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	runtime, err := app.BootstrapExisting(ctx, cfg, app.Options{})
+	runtime, err := open(ctx, cfg, app.Options{})
 	if err != nil {
 		return fmt.Errorf("open local registry: %w", err)
 	}
@@ -487,7 +507,13 @@ func writeCLIJSON(stdout io.Writer, value any) error {
 	return nil
 }
 
-func runPublishAnnouncement(
+type announcementPublisher func(protocol.AnnouncementDraft) (protocol.AnnouncementPublishResult, error)
+
+func runPublishAnnouncement(args []string, stdin io.Reader, stdout io.Writer) error {
+	return announcementPublisher(registryCommands(withRegistryService).publishLocal).runPublishAnnouncement(args, stdin, stdout)
+}
+
+func (publish announcementPublisher) runPublishAnnouncement(
 	args []string,
 	stdin io.Reader,
 	stdout io.Writer,
@@ -541,31 +567,27 @@ func runPublishAnnouncement(
 		return err
 	}
 
-	cfg, err := config.Load()
+	result, err := publish(draft)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	runtime, err := app.Bootstrap(ctx, cfg, app.Options{})
-	if err != nil {
-		return fmt.Errorf("open registry for announcement publication: %w", err)
-	}
-	defer runtime.Close()
+	return writeCLIJSON(stdout, result)
+}
 
-	result, err := runtime.Service.PublishAnnouncement(ctx, draft)
-	if err != nil {
-		return fmt.Errorf("publish announcement: %w", err)
-	}
-	if err := runtime.Service.VerifyState(ctx); err != nil {
-		return fmt.Errorf("verify registry after announcement publication: %w", err)
-	}
-	encoder := json.NewEncoder(stdout)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(result); err != nil {
-		return fmt.Errorf("write publication result: %w", err)
-	}
-	return nil
+func (commands registryCommands) publishLocal(draft protocol.AnnouncementDraft) (protocol.AnnouncementPublishResult, error) {
+	var result protocol.AnnouncementPublishResult
+	err := commands(func(ctx context.Context, registry *service.Service) error {
+		published, err := registry.PublishAnnouncement(ctx, draft)
+		if err != nil {
+			return fmt.Errorf("publish announcement: %w", err)
+		}
+		if err := registry.VerifyState(ctx); err != nil {
+			return fmt.Errorf("verify registry after announcement publication: %w", err)
+		}
+		result = published
+		return nil
+	})
+	return result, err
 }
 
 func runInitialize(logger *slog.Logger) error {
@@ -573,9 +595,13 @@ func runInitialize(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	return initialize(cfg, logger, app.InitializeProvisioned)
+}
+
+func initialize(cfg config.Config, logger *slog.Logger, provision func(context.Context, config.Config, app.Options) (string, error)) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	keyID, err := app.InitializeProvisioned(ctx, cfg, app.Options{Logger: logger})
+	keyID, err := provision(ctx, cfg, app.Options{Logger: logger})
 	if err != nil {
 		return fmt.Errorf("initialize provisioned registry identity: %w", err)
 	}
@@ -605,16 +631,24 @@ func runDemoServer(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	return startDemo(logger, cfg, demoseed.Seed, demoseed.RefreshQualifiedMAU, serveRegistry)
+}
+
+func startDemo(logger *slog.Logger, cfg config.Config,
+	seed func(context.Context, config.Config, *slog.Logger) (demoseed.Summary, error),
+	refreshMAU func(context.Context, config.Config, *slog.Logger, time.Time) (demoseed.RefreshSummary, error),
+	serve func(*slog.Logger, config.Config) error,
+) error {
 	seedContext, cancelSeed := context.WithTimeout(
 		context.Background(),
 		2*time.Minute,
 	)
 	defer cancelSeed()
-	summary, err := demoseed.Seed(seedContext, cfg, logger)
+	summary, err := seed(seedContext, cfg, logger)
 	if err != nil {
 		return fmt.Errorf("seed isolated demo registry: %w", err)
 	}
-	refresh, err := demoseed.RefreshQualifiedMAU(
+	refresh, err := refreshMAU(
 		seedContext,
 		cfg,
 		logger,
@@ -632,7 +666,8 @@ func runDemoServer(logger *slog.Logger) error {
 		"qmau_through_period", refresh.ThroughPeriod,
 		"qmau_snapshots_added", refresh.AddedSnapshots,
 	)
-	return serveRegistry(logger, cfg)
+	cancelSeed()
+	return serve(logger, cfg)
 }
 
 func serveRegistry(logger *slog.Logger, cfg config.Config) error {
@@ -643,19 +678,28 @@ func serveRegistry(logger *slog.Logger, cfg config.Config) error {
 	)
 	defer stop()
 
-	runtime, err := app.Bootstrap(rootContext, cfg, app.Options{Logger: logger})
+	return serveRuntime(rootContext, cfg, logger, app.Bootstrap, net.Listen)
+}
+
+func serveRuntime(rootContext context.Context, cfg config.Config, logger *slog.Logger, open openRuntime, listen func(string, string) (net.Listener, error)) error {
+	runtime, err := open(rootContext, cfg, app.Options{Logger: logger})
 	if err != nil {
 		return fmt.Errorf("bootstrap registry: %w", err)
 	}
 	defer runtime.Close()
 
-	listener, err := net.Listen("tcp", cfg.ListenAddress)
+	return serveHTTP(rootContext, cfg, logger, runtime.Service, listen)
+}
+
+func serveHTTP(rootContext context.Context, cfg config.Config, logger *slog.Logger,
+	registry *service.Service, listen func(string, string) (net.Listener, error),
+) error {
+	listener, err := listen("tcp", cfg.ListenAddress)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.ListenAddress, err)
 	}
-	defer listener.Close()
 
-	handler := httpapi.New(runtime.Service, httpapi.Options{
+	handler := httpapi.New(registry, httpapi.Options{
 		MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 		Logger:              logger,
 	})
@@ -668,36 +712,44 @@ func serveRegistry(logger *slog.Logger, cfg config.Config) error {
 		MaxHeaderBytes:    16 * 1024,
 	}
 
-	workerContext, cancelWorker := context.WithCancel(rootContext)
-	defer cancelWorker()
-	go runtime.Service.RunCheckpointWorker(workerContext, cfg.CheckpointInterval)
+	return runServerTasks(rootContext, cfg, logger, registry.RunCheckpointWorker,
+		func() error {
+			logger.Info("registry is accepting requests", "address", listener.Addr().String(),
+				"registry_key_id", registry.RegistryKeyID())
+			return server.Serve(listener)
+		}, server.Shutdown)
+}
+
+func runServerTasks(ctx context.Context, cfg config.Config, logger *slog.Logger,
+	checkpoints func(context.Context, time.Duration),
+	serve func() error,
+	shutdown func(context.Context) error,
+) error {
+	workerContext, cancelWorker := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		checkpoints(workerContext, cfg.CheckpointInterval)
+	}()
+	// The caller closes the store as soon as we return.
+	defer func() {
+		cancelWorker()
+		<-workerDone
+	}()
 
 	serverErrors := make(chan error, 1)
-	go func() {
-		serverErrors <- server.Serve(listener)
-	}()
-	logger.Info(
-		"registry is accepting requests",
-		"address", listener.Addr().String(),
-		"registry_key_id", runtime.SigningKey.KeyID(),
-	)
-
+	go func() { serverErrors <- serve() }()
+	var serveErr error
 	select {
-	case serveErr := <-serverErrors:
-		if errors.Is(serveErr, http.ErrServerClosed) {
-			return nil
+	case serveErr = <-serverErrors:
+	case <-ctx.Done():
+		shutdownContext, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancelShutdown()
+		if err := shutdown(shutdownContext); err != nil {
+			return fmt.Errorf("shut down registry HTTP server: %w", err)
 		}
-		return fmt.Errorf("serve registry HTTP: %w", serveErr)
-	case <-rootContext.Done():
+		serveErr = <-serverErrors
 	}
-
-	cancelWorker()
-	shutdownContext, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-	defer cancelShutdown()
-	if err := server.Shutdown(shutdownContext); err != nil {
-		return fmt.Errorf("shut down registry HTTP server: %w", err)
-	}
-	serveErr := <-serverErrors
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return fmt.Errorf("serve registry HTTP: %w", serveErr)
 	}
@@ -710,8 +762,11 @@ func runHealthcheck() error {
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	request, err := http.NewRequest(http.MethodGet, cfg.HealthcheckURL, nil)
+	return checkHealth(cfg.HealthcheckURL, &http.Client{Timeout: 3 * time.Second})
+}
+
+func checkHealth(url string, client *http.Client) error {
+	request, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("build health-check request: %w", err)
 	}

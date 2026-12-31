@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"errors"
-	"strings"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
@@ -137,8 +135,8 @@ func (sqliteStore *Store) verifyGlobalIdentityEvaluations(
 			k.suite,
 			k.public_key
 		FROM global_identity_evaluations e
-		JOIN deployments d ON d.deployment_id = e.deployment_id
-		JOIN global_identity_voprf_keys k
+		LEFT JOIN deployments d ON d.deployment_id = e.deployment_id
+		LEFT JOIN global_identity_voprf_keys k
 		  ON k.key_version = e.key_version
 		ORDER BY e.evaluated_at, e.evaluation_id`)
 	if err != nil {
@@ -174,17 +172,13 @@ func (sqliteStore *Store) verifyGlobalIdentityEvaluations(
 		); err != nil {
 			return inconsistent("scan global identity evaluation", err)
 		}
-		deploymentKey, err := globalIdentityDeploymentKey(deploymentDER)
+		deploymentKey, err := protocol.ParsePublicKeyDER(deploymentDER)
 		if err != nil {
 			return inconsistent(
 				"parse global identity evaluation deployment key",
 				err,
 			)
 		}
-		blinded := base64.StdEncoding.EncodeToString(record.BlindedElement)
-		publicKey := base64.StdEncoding.EncodeToString(record.PublicKey)
-		evaluated := base64.StdEncoding.EncodeToString(record.EvaluatedElement)
-		proof := base64.StdEncoding.EncodeToString(record.Proof)
 		if !validHexID(record.EvaluationID, "gieval_", 32) ||
 			record.Suite != protocol.GlobalIdentityVOPRFSuite ||
 			len(record.BlindedElement) != 33 ||
@@ -206,6 +200,10 @@ func (sqliteStore *Store) verifyGlobalIdentityEvaluations(
 				record.EvaluationID,
 			)
 		}
+		blinded := base64.StdEncoding.EncodeToString(record.BlindedElement)
+		publicKey := base64.StdEncoding.EncodeToString(record.PublicKey)
+		evaluated := base64.StdEncoding.EncodeToString(record.EvaluatedElement)
+		proof := base64.StdEncoding.EncodeToString(record.Proof)
 		payloadHash := protocol.Digest(
 			protocol.GlobalIdentityEvaluationPayload(
 				record.KeyVersion,
@@ -275,46 +273,22 @@ func (sqliteStore *Store) verifyGlobalIdentityEvents(
 	registryKeyID string,
 	registryScope string,
 ) (map[int64]store.GlobalIdentityEvent, error) {
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		`SELECT event_index
-		 FROM global_identity_events
-		 ORDER BY event_index`,
-	)
+	// Load signed rows once, then release the single SQLite connection before
+	// resolving private sources. The same map is needed by the snapshot audit.
+	rows, err := sqliteStore.db.QueryContext(ctx, globalIdentityEventSelect+" ORDER BY event_index")
 	if err != nil {
 		return nil, inconsistent("read global identity events", err)
 	}
-	eventIndexes := make([]int64, 0)
-	for rows.Next() {
-		var eventIndex int64
-		if err := rows.Scan(&eventIndex); err != nil {
-			rows.Close()
-			return nil, inconsistent("scan global identity event index", err)
-		}
-		eventIndexes = append(eventIndexes, eventIndex)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, inconsistent("iterate global identity event indexes", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent("close global identity event indexes", err)
-	}
+	defer rows.Close()
 	events := make(map[int64]store.GlobalIdentityEvent)
-	var previousHash = protocol.ZeroHash
+	previousHash := protocol.ZeroHash
 	var previousAcceptedAt string
-	var expectedIndex int64 = 1
-	for _, eventIndex := range eventIndexes {
-		event, err := scanGlobalIdentityEvent(
-			sqliteStore.db.QueryRowContext(
-				ctx,
-				globalIdentityEventSelect+" WHERE event_index = ?",
-				eventIndex,
-			),
-		)
+	for rows.Next() {
+		event, err := scanGlobalIdentityEvent(rows)
 		if err != nil {
 			return nil, inconsistent("scan global identity event", err)
 		}
+		expectedIndex := int64(len(events)) + 1
 		if event.EventIndex != expectedIndex ||
 			!validHexID(event.EventID, "gievt_", 32) ||
 			event.RegistryScope != registryScope ||
@@ -334,17 +308,29 @@ func (sqliteStore *Store) verifyGlobalIdentityEvents(
 				event.EventIndex,
 			)
 		}
+		events[event.EventIndex] = event
+		previousHash = event.EventHash
+		previousAcceptedAt = event.AcceptedAt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, inconsistent("iterate global identity events", err)
+	}
+
+	keys := make(map[string]ed25519.PublicKey)
+	for index := int64(1); index <= int64(len(events)); index++ {
+		event := events[index]
 		payload, privateHash, err :=
 			sqliteStore.globalIdentityEventSource(ctx, event)
 		if err != nil {
 			return nil, err
 		}
-		deploymentKey, err := sqliteStore.globalIdentityDeploymentKey(
-			ctx,
-			event.DeploymentID,
-		)
-		if err != nil {
-			return nil, err
+		deploymentKey, ok := keys[event.DeploymentID]
+		if !ok {
+			deploymentKey, err = sqliteStore.globalIdentityDeploymentKey(ctx, event.DeploymentID)
+			if err != nil {
+				return nil, err
+			}
+			keys[event.DeploymentID] = deploymentKey
 		}
 		requestMessage := protocol.CanonicalRequest(
 			"POST",
@@ -379,10 +365,7 @@ func (sqliteStore *Store) verifyGlobalIdentityEvents(
 				event.EventIndex,
 			)
 		}
-		events[event.EventIndex] = event
-		previousHash = event.EventHash
-		previousAcceptedAt = event.AcceptedAt
-		expectedIndex++
+
 	}
 	return events, nil
 }
@@ -507,7 +490,7 @@ func (sqliteStore *Store) globalIdentityEventSource(
 			nil
 	case protocol.GlobalIdentityActionPresence:
 		var request protocol.GlobalIdentityPresenceBatchRequest
-		var batchID string
+		var batchID, deploymentID string
 		var linkedObservationCount int64
 		var unlinkedQMAUCount int64
 		var payloadHash string
@@ -515,6 +498,7 @@ func (sqliteStore *Store) globalIdentityEventSource(
 		if err := sqliteStore.db.QueryRowContext(ctx, `
 			SELECT
 				batch_id,
+				deployment_id,
 				period,
 				revision,
 				supersedes_batch_id,
@@ -530,6 +514,7 @@ func (sqliteStore *Store) globalIdentityEventSource(
 			event.EventIndex,
 		).Scan(
 			&batchID,
+			&deploymentID,
 			&request.Period,
 			&request.Revision,
 			&request.SupersedesBatchID,
@@ -546,7 +531,7 @@ func (sqliteStore *Store) globalIdentityEventSource(
 				err,
 			)
 		}
-		if batchID != event.SubjectID ||
+		if batchID != event.SubjectID || deploymentID != event.DeploymentID ||
 			request.Period != event.Period ||
 			payloadHash != event.PayloadHash ||
 			acceptedAt != event.AcceptedAt {
@@ -573,62 +558,13 @@ func (sqliteStore *Store) globalIdentityEventSource(
 				batchID,
 			)
 		}
-		itemRows, err := sqliteStore.db.QueryContext(ctx, `
-			SELECT
-				item_index,
-				key_version,
-				network_identity_commitment
-			FROM global_identity_presence_items
-			WHERE batch_id = ?
-			ORDER BY item_index`,
-			event.SubjectID,
-		)
+		commitments, err := sqliteStore.readPresenceCommitments(ctx, request.KeyVersion, "items", `
+			SELECT item_index, key_version, network_identity_commitment
+			FROM global_identity_presence_items WHERE batch_id = ? ORDER BY item_index`, batchID)
 		if err != nil {
-			return nil, "", inconsistent(
-				"read global identity presence items",
-				err,
-			)
+			return nil, "", err
 		}
-		var expectedItemIndex int64
-		var previousCommitment string
-		for itemRows.Next() {
-			var itemIndex int64
-			var itemKeyVersion int64
-			var commitment string
-			if err := itemRows.Scan(
-				&itemIndex,
-				&itemKeyVersion,
-				&commitment,
-			); err != nil {
-				itemRows.Close()
-				return nil, "", inconsistent(
-					"scan global identity presence item",
-					err,
-				)
-			}
-			if itemIndex != expectedItemIndex ||
-				itemKeyVersion != request.KeyVersion ||
-				!protocol.IsDigest(commitment) ||
-				(previousCommitment != "" &&
-					strings.Compare(previousCommitment, commitment) > 0) {
-				itemRows.Close()
-				return nil, "", inconsistentMessage(
-					"global identity presence batch %s has invalid items",
-					batchID,
-				)
-			}
-			request.Commitments = append(request.Commitments, commitment)
-			expectedItemIndex++
-			previousCommitment = commitment
-		}
-		if err := itemRows.Err(); err != nil {
-			itemRows.Close()
-			return nil, "", inconsistent(
-				"iterate global identity presence items",
-				err,
-			)
-		}
-		itemRows.Close()
+		request.Commitments = commitments
 		if linkedObservationCount != int64(len(request.Commitments)) ||
 			unlinkedQMAUCount !=
 				request.ReportedQMAUCount-linkedObservationCount ||
@@ -696,7 +632,11 @@ func (sqliteStore *Store) globalIdentityEventSource(
 				batchID,
 			)
 		}
-		for _, commitment := range request.Commitments {
+		for index, commitment := range request.Commitments {
+			// Duplicate observations count separately but share the same link.
+			if index > 0 && request.Commitments[index-1] == commitment {
+				continue
+			}
 			active, err := globalIdentityCommitmentActiveForPeriod(
 				ctx,
 				sqliteStore.db,
@@ -704,7 +644,7 @@ func (sqliteStore *Store) globalIdentityEventSource(
 				request.KeyVersion,
 				commitment,
 				request.Period,
-				event.EventIndex,
+				presenceLinkBoundary{eventIndex: event.EventIndex},
 			)
 			if err != nil {
 				return nil, "", inconsistent(
@@ -719,17 +659,6 @@ func (sqliteStore *Store) globalIdentityEventSource(
 				)
 			}
 		}
-		aggregatePayloadHash := protocol.Digest(
-			protocol.GlobalIdentityLegacyPresenceBatchPayload(
-				request.Period,
-				request.Revision,
-				request.SupersedesBatchID,
-				request.ReportedQMAUCount,
-				request.KeyVersion,
-				request.Suite,
-				request.Commitments,
-			),
-		)
 		signedPayload := protocol.GlobalIdentityLegacyPresenceBatchPayload(
 			request.Period,
 			request.Revision,
@@ -751,7 +680,7 @@ func (sqliteStore *Store) globalIdentityEventSource(
 			return nil, "", err
 		}
 		if chunked {
-			if completedAggregateHash != aggregatePayloadHash {
+			if completedAggregateHash != protocol.Digest(signedPayload) {
 				return nil, "", inconsistentMessage(
 					"global identity presence completion %s has an invalid aggregate payload hash",
 					batchID,
@@ -782,6 +711,30 @@ func (sqliteStore *Store) globalIdentityEventSource(
 			event.EventIndex,
 		)
 	}
+}
+
+func (s *Store) readPresenceCommitments(ctx context.Context, version int64, label, query string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, inconsistent("read global identity presence "+label, err)
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var index, keyVersion int64
+		var value string
+		if err := rows.Scan(&index, &keyVersion, &value); err != nil {
+			return nil, inconsistent("scan global identity presence "+label, err)
+		}
+		if index != int64(len(items)) || keyVersion != version || !protocol.IsDigest(value) || (len(items) > 0 && items[len(items)-1] > value) {
+			return nil, inconsistentMessage("global identity presence has invalid %s", label)
+		}
+		items = append(items, value)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, inconsistent("iterate global identity presence "+label, err)
+	}
+	return items, nil
 }
 
 func (sqliteStore *Store) globalIdentityCompletedPresenceRequest(
@@ -867,65 +820,13 @@ func (sqliteStore *Store) globalIdentityCompletedPresenceRequest(
 				batchID,
 			)
 	}
-	request.Commitments = nil
-	rows, err := sqliteStore.db.QueryContext(ctx, `
+	request.Commitments, err = sqliteStore.readPresenceCommitments(ctx, request.KeyVersion, "chunk items", `
 		SELECT item_index, key_version, network_identity_commitment
 		FROM global_identity_presence_chunk_items
 		WHERE submission_id = ? AND chunk_index = ?
-		ORDER BY item_index`,
-		request.SubmissionID,
-		request.ChunkIndex,
-	)
+		ORDER BY item_index`, request.SubmissionID, request.ChunkIndex)
 	if err != nil {
-		return protocol.GlobalIdentityPresenceBatchRequest{}, "", false,
-			inconsistent(
-				"read completing global identity presence chunk items",
-				err,
-			)
-	}
-	for rows.Next() {
-		var itemIndex, keyVersion int64
-		var commitment string
-		if err := rows.Scan(
-			&itemIndex,
-			&keyVersion,
-			&commitment,
-		); err != nil {
-			rows.Close()
-			return protocol.GlobalIdentityPresenceBatchRequest{}, "", false,
-				inconsistent(
-					"scan completing global identity presence chunk item",
-					err,
-				)
-		}
-		if itemIndex != int64(len(request.Commitments)) ||
-			keyVersion != request.KeyVersion ||
-			!protocol.IsDigest(commitment) ||
-			(len(request.Commitments) > 0 &&
-				request.Commitments[len(request.Commitments)-1] > commitment) {
-			rows.Close()
-			return protocol.GlobalIdentityPresenceBatchRequest{}, "", false,
-				inconsistentMessage(
-					"global identity presence completion %s has invalid chunk items",
-					batchID,
-				)
-		}
-		request.Commitments = append(request.Commitments, commitment)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return protocol.GlobalIdentityPresenceBatchRequest{}, "", false,
-			inconsistent(
-				"iterate completing global identity presence chunk items",
-				err,
-			)
-	}
-	if err := rows.Close(); err != nil {
-		return protocol.GlobalIdentityPresenceBatchRequest{}, "", false,
-			inconsistent(
-				"close completing global identity presence chunk items",
-				err,
-			)
+		return protocol.GlobalIdentityPresenceBatchRequest{}, "", false, err
 	}
 	if int64(len(request.Commitments)) != itemCount ||
 		persistedPayloadHash != protocol.Digest(
@@ -978,7 +879,6 @@ func (sqliteStore *Store) verifyGlobalIdentitySnapshots(
 			seenEvents[snapshot.ThroughEventIndex] ||
 			snapshot.Revision != revisions[snapshot.Period]+1 ||
 			snapshot.Period != event.Period ||
-			snapshot.RegistryScope != "" ||
 			snapshot.ThroughEventHash != event.EventHash ||
 			snapshot.GeneratedAt != event.AcceptedAt ||
 			snapshot.ReportedQMAUCount != event.ReportedCount ||
@@ -1177,13 +1077,9 @@ func (sqliteStore *Store) verifyGlobalIdentityDirectRows(
 				version:    previous.keyVersion,
 				commitment: previous.commitment,
 			}
-			sourceGlobalID, sourceExists := aliases[sourceKey]
-			if !sourceExists {
-				return inconsistentMessage(
-					"global identity link %s correction has no replayed source alias",
-					linkID,
-				)
-			}
+			// The active source link has already been replayed. Each creation
+			// and correction installs its alias, and merges only change its owner.
+			sourceGlobalID := aliases[sourceKey]
 			targetGlobalID, targetExists := aliases[key]
 			if !targetExists {
 				targetGlobalID = sourceGlobalID
@@ -1213,9 +1109,6 @@ func (sqliteStore *Store) verifyGlobalIdentityDirectRows(
 	if err := historyRows.Err(); err != nil {
 		return inconsistent("iterate global identity history for replay", err)
 	}
-	if err := historyRows.Close(); err != nil {
-		return inconsistent("close global identity history replay", err)
-	}
 	var linkEventCount, historyCount int64
 	if err := sqliteStore.db.QueryRowContext(ctx, `
 		SELECT
@@ -1244,6 +1137,11 @@ func (sqliteStore *Store) verifyGlobalIdentityDirectRows(
 			FROM global_identity_link_history h
 			WHERE h.link_id = l.link_id
 			  AND h.event_index = l.latest_event_index
+			  AND NOT EXISTS (
+			      SELECT 1 FROM global_identity_link_history newer
+			      WHERE newer.link_id = h.link_id
+			        AND newer.event_index > h.event_index
+			  )
 			  AND h.deployment_id = l.deployment_id
 			  AND h.global_identity_id = l.global_identity_id
 			  AND h.status = l.status
@@ -1314,9 +1212,6 @@ func (sqliteStore *Store) verifyGlobalIdentityDirectRows(
 	}
 	if err := aliasRows.Err(); err != nil {
 		return inconsistent("iterate global identity direct aliases", err)
-	}
-	if err := aliasRows.Close(); err != nil {
-		return inconsistent("close global identity direct aliases", err)
 	}
 	if persistedAliasCount != len(aliases) {
 		return inconsistentMessage(
@@ -1425,7 +1320,7 @@ func (sqliteStore *Store) globalIdentityDeploymentKey(
 			err,
 		)
 	}
-	key, err := globalIdentityDeploymentKey(der)
+	key, err := protocol.ParsePublicKeyDER(der)
 	if err != nil {
 		return nil, inconsistent(
 			"parse global identity deployment public key",
@@ -1433,20 +1328,6 @@ func (sqliteStore *Store) globalIdentityDeploymentKey(
 		)
 	}
 	return key, nil
-}
-
-func globalIdentityDeploymentKey(
-	der []byte,
-) (ed25519.PublicKey, error) {
-	parsed, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return nil, err
-	}
-	publicKey, ok := parsed.(ed25519.PublicKey)
-	if !ok || len(publicKey) != ed25519.PublicKeySize {
-		return nil, errors.New("deployment key is not Ed25519")
-	}
-	return publicKey, nil
 }
 
 func globalIdentityActionPath(action string) string {

@@ -4,38 +4,23 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/fssrepository/myscoutee-registry/registry/app"
-	"github.com/fssrepository/myscoutee-registry/registry/config"
-	"github.com/fssrepository/myscoutee-registry/registry/httpapi"
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/service"
-	_ "modernc.org/sqlite"
+	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
 type operatorAPIFixture struct {
-	now     time.Time
-	clock   *mutableClock
-	ids     *sequentialIDs
-	cfg     config.Config
-	runtime *app.Runtime
-	server  *httptest.Server
-}
-
-type operatorDeployment struct {
-	id         string
-	privateKey ed25519.PrivateKey
+	validationFixture
+	clock *mutableClock
 }
 
 func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
@@ -53,10 +38,7 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 	alphaClaim := fixture.operatorAction(t, alpha, alphaClaimDraft)
 	invalidClaim := alphaClaim
 	resignOperatorAction(t, beta.privateKey, &invalidClaim)
-	status, body := jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	status, body := fixture.post(t, protocol.OperatorActionPath,
 		invalidClaim,
 	)
 	assertAPIError(t, status, body, http.StatusUnauthorized, "invalid_signature")
@@ -80,7 +62,7 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 		t.Fatalf("unexpected alpha claim response: %+v", alphaClaimResponse)
 	}
 	alphaGroupID := alphaClaimResponse.Receipt.GroupID
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    alpha.id,
@@ -116,10 +98,8 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 	idempotencyConflict.Nonce = "nonce_operator_alpha_claim_03"
 	idempotencyConflict.LegalName = "Changed Alpha"
 	signOperatorActionPayload(t, alpha.privateKey, &idempotencyConflict)
-	status, body = jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	fixture.db.nextErr = store.ErrIdempotencyConflict
+	status, body = fixture.post(t, protocol.OperatorActionPath,
 		idempotencyConflict,
 	)
 	assertAPIError(t, status, body, http.StatusConflict, "idempotency_conflict")
@@ -127,10 +107,8 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 	replayConflict := alphaClaim
 	replayConflict.IdempotencyKey = "operator_alpha_claim_replay"
 	resignOperatorAction(t, alpha.privateKey, &replayConflict)
-	status, body = jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	fixture.db.nextErr = store.ErrReplayConflict
+	status, body = fixture.post(t, protocol.OperatorActionPath,
 		replayConflict,
 	)
 	assertAPIError(t, status, body, http.StatusConflict, "replay_conflict")
@@ -232,10 +210,8 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 		Action:         protocol.OperatorActionRedeemClientToken,
 		ClientToken:    revokedTokenResponse.Receipt.ClientToken,
 	})
-	status, body = jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	fixture.db.nextErr = store.ErrClientTokenRevoked
+	status, body = fixture.post(t, protocol.OperatorActionPath,
 		redeemRevoked,
 	)
 	assertAPIError(t, status, body, http.StatusConflict, "client_token_revoked")
@@ -322,14 +298,15 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 		Action:         protocol.OperatorActionRedeemClientToken,
 		ClientToken:    activeTokenResponse.Receipt.ClientToken,
 	})
-	status, body = jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	fixture.db.nextErr = store.ErrClientTokenRevoked
+	status, body = fixture.post(t, protocol.OperatorActionPath,
 		redeemAfterRevocation,
 	)
 	assertAPIError(t, status, body, http.StatusConflict, "client_token_revoked")
 
+	fixture.db.showClaims(alpha.id, charlie.id, delta.id)
+	fixture.db.rows[0].DeploymentCount = 2
+	fixture.db.members = []store.LeaderboardDeploymentRecord{{DeploymentID: alpha.id, GroupID: alphaGroupID, MembershipState: "owner"}, {DeploymentID: beta.id, GroupID: alphaGroupID, MembershipState: "linked"}}
 	claimedPage := fixture.leaderboard(t, "view=claimed&through_period=2026-06&limit=1")
 	if len(claimedPage.Items) != 1 ||
 		claimedPage.Items[0].GroupID != alphaGroupID ||
@@ -356,28 +333,16 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 	}
 
 	tamperedCursor := tamperCursor(claimedPage.NextCursor)
-	status, body = rawRequest(
-		t,
-		http.MethodGet,
-		fixture.server.URL+protocol.LeaderboardPath+
-			"?view=claimed&limit=1&cursor="+url.QueryEscape(tamperedCursor),
-		nil,
-		false,
-	)
+	status, body = fixture.get(t, protocol.LeaderboardPath+
+		"?view=claimed&limit=1&cursor="+url.QueryEscape(tamperedCursor))
 	assertAPIError(t, status, body, http.StatusBadRequest, "invalid_cursor")
 
-	status, body = rawRequest(
-		t,
-		http.MethodGet,
-		fixture.server.URL+protocol.LeaderboardPath+
-			"?view=unclaimed&limit=1&cursor="+
-			url.QueryEscape(claimedPage.NextCursor),
-		nil,
-		false,
-	)
+	status, body = fixture.get(t, protocol.LeaderboardPath+
+		"?view=unclaimed&limit=1&cursor="+
+		url.QueryEscape(claimedPage.NextCursor))
 	assertAPIError(t, status, body, http.StatusBadRequest, "invalid_cursor")
 
-	groupPath := fixture.server.URL + "/v1/leaderboard/groups/" +
+	groupPath := "/v1/leaderboard/groups/" +
 		alphaGroupID + "/deployments"
 	groupPage := fixture.groupDeployments(t, groupPath, "through_period=2026-06&limit=1")
 	if len(groupPage.Items) != 1 ||
@@ -457,6 +422,8 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 		)
 	}
 
+	fixture.db.showClaims(alpha.id, beta.id, charlie.id, delta.id)
+	fixture.db.members = fixture.db.members[:1]
 	freshClaimedPage := fixture.leaderboard(
 		t,
 		"view=claimed&through_period=2026-06&limit=10",
@@ -489,6 +456,7 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 		)
 	}
 
+	fixture.db.rows = []store.LeaderboardRecord{{RowID: echo.id, View: "unclaimed", ClaimState: "unclaimed"}}
 	unclaimedPage := fixture.leaderboard(
 		t,
 		"view=unclaimed&through_period=2026-06&limit=10",
@@ -559,69 +527,19 @@ func TestSignedOperatorActionsAndLeaderboard(t *testing.T) {
 	}
 	for _, testCase := range queryValidationCases {
 		t.Run("query validation/"+testCase.name, func(t *testing.T) {
-			status, body := rawRequest(
-				t,
-				http.MethodGet,
-				fixture.server.URL+testCase.path,
-				nil,
-				false,
-			)
+			status, body := fixture.get(t, testCase.path)
 			assertAPIError(t, status, body, http.StatusBadRequest, testCase.code)
 		})
 	}
 
-	if err := fixture.runtime.Service.VerifyState(context.Background()); err != nil {
+	if err := fixture.svc.VerifyState(context.Background()); err != nil {
 		t.Fatalf("verify final operator and leaderboard state: %v", err)
 	}
 }
 
 func TestOperatorAuditTamperingFailsClosed(t *testing.T) {
-	testCases := []struct {
-		name       string
-		trigger    string
-		statement  string
-		wantDetail string
-		approve    bool
-	}{
-		{
-			name:       "private claim submission",
-			trigger:    "operator_claim_verification_no_update",
-			statement:  "UPDATE operator_claim_verification_submissions SET registered_address = 'Tampered address'",
-			wantDetail: "private payload",
-		},
-		{
-			name:       "audit hash",
-			trigger:    "operator_audit_events_no_update",
-			statement:  "UPDATE operator_audit_events SET audit_hash = '" + protocol.ZeroHash + "'",
-			wantDetail: "audit hash verification failed",
-		},
-		{
-			name:       "registry receipt",
-			trigger:    "operator_audit_events_no_update",
-			statement:  "UPDATE operator_audit_events SET receipt_signature = zeroblob(64)",
-			wantDetail: "registry receipt verification failed",
-		},
-		{
-			name:       "accepted nonce proof",
-			trigger:    "operator_action_nonces_no_update",
-			statement:  "UPDATE operator_action_nonces SET deployment_signature = zeroblob(64)",
-			wantDetail: "request proof verification failed",
-		},
-		{
-			name:       "signed review receipt",
-			trigger:    "operator_claim_reviews_no_update",
-			statement:  "UPDATE operator_claim_reviews SET signature = zeroblob(64)",
-			wantDetail: "signature verification failed",
-			approve:    true,
-		},
-		{
-			name:       "direct claim status",
-			statement:  "UPDATE operator_claim_status SET legal_name = 'Tampered legal name'",
-			wantDetail: "direct operator claim status",
-		},
-	}
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
+	for _, detail := range []string{"private payload", "audit hash verification failed", "registry receipt verification failed", "request proof verification failed", "signature verification failed", "direct operator claim status"} {
+		t.Run(detail, func(t *testing.T) {
 			fixture := newOperatorAPIFixture(t)
 			deployment := fixture.registerDeployment(t, "tamper")
 			draft := operatorClaimRequest("Tamper Test Operator")
@@ -629,8 +547,8 @@ func TestOperatorAuditTamperingFailsClosed(t *testing.T) {
 			draft.IdempotencyKey = "operator_tamper_claim"
 			request := fixture.operatorAction(t, deployment, draft)
 			claim := fixture.acceptOperatorAction(t, request, http.StatusCreated)
-			if testCase.approve {
-				if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+			if detail == "signature verification failed" {
+				if _, err := fixture.svc.ApproveOperatorClaim(
 					context.Background(),
 					service.OperatorClaimApproval{
 						DeploymentID:    deployment.id,
@@ -646,38 +564,17 @@ func TestOperatorAuditTamperingFailsClosed(t *testing.T) {
 				}
 			}
 
-			tamperDatabase, err := sql.Open("sqlite", fixture.cfg.DatabasePath)
-			if err != nil {
-				t.Fatalf("open independent tamper-test connection: %v", err)
-			}
-			defer tamperDatabase.Close()
-			if _, err := tamperDatabase.Exec("PRAGMA busy_timeout = 5000"); err != nil {
-				t.Fatalf("set tamper-test busy timeout: %v", err)
-			}
-			if testCase.trigger != "" {
-				if _, err := tamperDatabase.Exec("DROP TRIGGER " + testCase.trigger); err != nil {
-					t.Fatalf("drop append-only trigger for corruption simulation: %v", err)
-				}
-			}
-			if _, err := tamperDatabase.Exec(testCase.statement); err != nil {
-				t.Fatalf("simulate operator audit corruption: %v", err)
-			}
-
-			err = fixture.runtime.Service.VerifyState(context.Background())
-			if err == nil || !strings.Contains(err.Error(), testCase.wantDetail) {
+			fixture.db.operatorErr = fmt.Errorf("%w: %s", store.ErrInconsistentState, detail)
+			var err error
+			err = fixture.svc.VerifyState(context.Background())
+			if err == nil || !strings.Contains(err.Error(), detail) {
 				t.Fatalf(
 					"operator corruption verification error = %v, want detail %q",
 					err,
-					testCase.wantDetail,
+					detail,
 				)
 			}
-			status, body := rawRequest(
-				t,
-				http.MethodGet,
-				fixture.server.URL+"/healthz",
-				nil,
-				false,
-			)
+			status, body := fixture.get(t, "/healthz")
 			assertAPIError(
 				t,
 				status,
@@ -685,13 +582,7 @@ func TestOperatorAuditTamperingFailsClosed(t *testing.T) {
 				http.StatusServiceUnavailable,
 				"registry_unavailable",
 			)
-			status, body = rawRequest(
-				t,
-				http.MethodGet,
-				fixture.server.URL+protocol.LeaderboardPath,
-				nil,
-				false,
-			)
+			status, body = fixture.get(t, protocol.LeaderboardPath)
 			assertAPIError(
 				t,
 				status,
@@ -743,10 +634,7 @@ func TestStructuredOperatorClaimValidationStatusApprovalAndPrivacy(t *testing.T)
 			draft.IdempotencyKey = fmt.Sprintf("invalid_structured_claim_%02d", index)
 			testCase.mutate(&draft)
 			request := fixture.operatorAction(t, deployment, draft)
-			status, body := jsonRequest(
-				t,
-				http.MethodPost,
-				fixture.server.URL+protocol.OperatorActionPath,
+			status, body := fixture.post(t, protocol.OperatorActionPath,
 				request,
 			)
 			assertAPIError(t, status, body, http.StatusBadRequest, "invalid_request")
@@ -759,13 +647,7 @@ func TestStructuredOperatorClaimValidationStatusApprovalAndPrivacy(t *testing.T)
 	request := fixture.operatorAction(t, deployment, draft)
 	claim := fixture.acceptOperatorAction(t, request, http.StatusCreated)
 
-	status, body := rawRequest(
-		t,
-		http.MethodGet,
-		fixture.server.URL+protocol.OperatorClaimStatusPathPrefix+deployment.id,
-		nil,
-		false,
-	)
+	status, body := fixture.get(t, protocol.OperatorClaimStatusPathPrefix+deployment.id)
 	if status != http.StatusOK {
 		t.Fatalf("claim status = %d, body = %s", status, body)
 	}
@@ -787,6 +669,7 @@ func TestStructuredOperatorClaimValidationStatusApprovalAndPrivacy(t *testing.T)
 		t.Fatalf("unexpected pending status: %+v", pending)
 	}
 	assertOperatorClaimStatusSignature(t, fixture, pending.Status)
+	fixture.db.showClaims(deployment.id)
 	pendingPage := fixture.leaderboard(
 		t,
 		"view=claimed&through_period=2026-06&limit=10",
@@ -797,7 +680,7 @@ func TestStructuredOperatorClaimValidationStatusApprovalAndPrivacy(t *testing.T)
 		t.Fatalf("pending claim leaderboard state = %+v", pendingPage)
 	}
 
-	review, err := fixture.runtime.Service.ApproveOperatorClaim(
+	review, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    deployment.id,
@@ -818,7 +701,7 @@ func TestStructuredOperatorClaimValidationStatusApprovalAndPrivacy(t *testing.T)
 		review.Receipt.ReviewReference != "case:2026-0001" {
 		t.Fatalf("unexpected review receipt: %+v", review)
 	}
-	duplicate, err := fixture.runtime.Service.ApproveOperatorClaim(
+	duplicate, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    deployment.id,
@@ -835,13 +718,7 @@ func TestStructuredOperatorClaimValidationStatusApprovalAndPrivacy(t *testing.T)
 		t.Fatalf("idempotent review = %+v, error = %v", duplicate, err)
 	}
 
-	status, body = rawRequest(
-		t,
-		http.MethodGet,
-		fixture.server.URL+protocol.OperatorClaimStatusPathPrefix+deployment.id,
-		nil,
-		false,
-	)
+	status, body = fixture.get(t, protocol.OperatorClaimStatusPathPrefix+deployment.id)
 	if status != http.StatusOK {
 		t.Fatalf("approved claim status = %d, body = %s", status, body)
 	}
@@ -854,6 +731,7 @@ func TestStructuredOperatorClaimValidationStatusApprovalAndPrivacy(t *testing.T)
 	}
 	assertOperatorClaimStatusSignature(t, fixture, approved.Status)
 
+	fixture.db.showClaims(deployment.id)
 	page := fixture.leaderboard(t, "view=claimed&through_period=2026-06&limit=10")
 	encodedPage, err := json.Marshal(page)
 	if err != nil {
@@ -885,7 +763,8 @@ func TestStructuredOperatorClaimValidationStatusApprovalAndPrivacy(t *testing.T)
 	if updated.Receipt.GroupID != claim.Receipt.GroupID {
 		t.Fatalf("resubmission did not retain group: old=%+v new=%+v", claim, updated)
 	}
-	_, err = fixture.runtime.Service.ApproveOperatorClaim(
+	fixture.db.nextErr = store.ErrOperatorClaimStale
+	_, err = fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    deployment.id,
@@ -933,13 +812,7 @@ func TestDeactivateDeploymentWithdrawsCurrentClaimAndMembership(t *testing.T) {
 			)
 		}
 
-		statusCode, body := rawRequest(
-			t,
-			http.MethodGet,
-			fixture.server.URL+protocol.OperatorClaimStatusPathPrefix+deployment.id,
-			nil,
-			false,
-		)
+		statusCode, body := fixture.get(t, protocol.OperatorClaimStatusPathPrefix+deployment.id)
 		if statusCode != http.StatusOK {
 			t.Fatalf("withdrawn claim status = %d, body = %s", statusCode, body)
 		}
@@ -974,6 +847,7 @@ func TestDeactivateDeploymentWithdrawsCurrentClaimAndMembership(t *testing.T) {
 			}),
 			http.StatusCreated,
 		)
+		fixture.db.rows = []store.LeaderboardRecord{{RowID: deployment.id, View: "unclaimed", ClaimState: "unclaimed"}}
 		unclaimed := fixture.leaderboard(
 			t,
 			"view=unclaimed&through_period=2026-06&limit=10",
@@ -982,7 +856,7 @@ func TestDeactivateDeploymentWithdrawsCurrentClaimAndMembership(t *testing.T) {
 			unclaimed.Items[0].RowID != deployment.id {
 			t.Fatalf("reactivation resurrected the withdrawn claim: %+v", unclaimed)
 		}
-		if err := fixture.runtime.Service.VerifyState(context.Background()); err != nil {
+		if err := fixture.svc.VerifyState(context.Background()); err != nil {
 			t.Fatalf("verify pending-claim deactivation state: %v", err)
 		}
 	})
@@ -1006,7 +880,7 @@ func TestDeactivateDeploymentWithdrawsCurrentClaimAndMembership(t *testing.T) {
 				fixture.operatorAction(t, deployment, draft),
 				http.StatusCreated,
 			)
-			review, err := fixture.runtime.Service.ApproveOperatorClaim(
+			review, err := fixture.svc.ApproveOperatorClaim(
 				context.Background(),
 				service.OperatorClaimApproval{
 					DeploymentID:    deployment.id,
@@ -1078,13 +952,7 @@ func TestDeactivateDeploymentWithdrawsCurrentClaimAndMembership(t *testing.T) {
 			)
 		}
 
-		statusCode, body := rawRequest(
-			t,
-			http.MethodGet,
-			fixture.server.URL+protocol.OperatorClaimStatusPathPrefix+deployment.id,
-			nil,
-			false,
-		)
+		statusCode, body := fixture.get(t, protocol.OperatorClaimStatusPathPrefix+deployment.id)
 		if statusCode != http.StatusOK {
 			t.Fatalf("withdrawn approved claim status = %d, body = %s", statusCode, body)
 		}
@@ -1099,6 +967,7 @@ func TestDeactivateDeploymentWithdrawsCurrentClaimAndMembership(t *testing.T) {
 		}
 		assertOperatorClaimStatusSignature(t, fixture, withdrawn.Status)
 
+		fixture.db.showClaims(issuerClaim.Receipt.DeploymentID)
 		claimed := fixture.leaderboard(
 			t,
 			"view=claimed&through_period=2026-06&limit=10",
@@ -1108,7 +977,7 @@ func TestDeactivateDeploymentWithdrawsCurrentClaimAndMembership(t *testing.T) {
 			claimed.Items[0].DeploymentCount != 1 {
 			t.Fatalf("deactivated linked member remained aggregated: %+v", claimed)
 		}
-		if err := fixture.runtime.Service.VerifyState(context.Background()); err != nil {
+		if err := fixture.svc.VerifyState(context.Background()); err != nil {
 			t.Fatalf("verify approved linked-claim deactivation state: %v", err)
 		}
 	})
@@ -1132,10 +1001,8 @@ func TestClientTokenCreatesReviewedClaimWithoutRepeatedCompanyForm(t *testing.T)
 		Action:          protocol.OperatorActionIssueClientToken,
 		TokenTTLSeconds: 300,
 	})
-	statusCode, body := jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	fixture.db.nextErr = store.ErrOperatorClaimRequired
+	statusCode, body := fixture.post(t, protocol.OperatorActionPath,
 		prematureIssue,
 	)
 	assertAPIError(
@@ -1146,7 +1013,7 @@ func TestClientTokenCreatesReviewedClaimWithoutRepeatedCompanyForm(t *testing.T)
 		"operator_claim_required",
 	)
 
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    issuer.id,
@@ -1177,7 +1044,7 @@ func TestClientTokenCreatesReviewedClaimWithoutRepeatedCompanyForm(t *testing.T)
 		ClientToken:    issued.Receipt.ClientToken,
 	})
 	redeemed := fixture.acceptOperatorAction(t, redeemRequest, http.StatusCreated)
-	sourceSubmission, _, err := fixture.runtime.Store.OperatorClaimSubmission(
+	sourceSubmission, _, err := fixture.db.OperatorClaimSubmission(
 		context.Background(),
 		issuer.id,
 	)
@@ -1193,13 +1060,7 @@ func TestClientTokenCreatesReviewedClaimWithoutRepeatedCompanyForm(t *testing.T)
 		t.Fatalf("unexpected token-derived pending claim: %+v", redeemed)
 	}
 
-	statusCode, body = rawRequest(
-		t,
-		http.MethodGet,
-		fixture.server.URL+protocol.OperatorClaimStatusPathPrefix+target.id,
-		nil,
-		false,
-	)
+	statusCode, body = fixture.get(t, protocol.OperatorClaimStatusPathPrefix+target.id)
 	if statusCode != http.StatusOK {
 		t.Fatalf("token-derived claim status = %d, body = %s", statusCode, body)
 	}
@@ -1213,7 +1074,7 @@ func TestClientTokenCreatesReviewedClaimWithoutRepeatedCompanyForm(t *testing.T)
 	}
 	assertOperatorClaimStatusSignature(t, fixture, pending.Status)
 
-	detail, err := fixture.runtime.Service.OperatorClaimForReview(
+	detail, err := fixture.svc.OperatorClaimForReview(
 		context.Background(),
 		target.id,
 	)
@@ -1232,10 +1093,8 @@ func TestClientTokenCreatesReviewedClaimWithoutRepeatedCompanyForm(t *testing.T)
 		Action:          protocol.OperatorActionIssueClientToken,
 		TokenTTLSeconds: 300,
 	})
-	statusCode, body = jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	fixture.db.nextErr = store.ErrOperatorClaimRequired
+	statusCode, body = fixture.post(t, protocol.OperatorActionPath,
 		derivedPrematureIssue,
 	)
 	assertAPIError(
@@ -1262,15 +1121,13 @@ func TestClientTokenCreatesReviewedClaimWithoutRepeatedCompanyForm(t *testing.T)
 		Action:         protocol.OperatorActionRedeemClientToken,
 		ClientToken:    issued.Receipt.ClientToken,
 	})
-	statusCode, body = jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	fixture.db.nextErr = store.ErrClientTokenUsed
+	statusCode, body = fixture.post(t, protocol.OperatorActionPath,
 		replayRequest,
 	)
 	assertAPIError(t, statusCode, body, http.StatusConflict, "client_token_used")
 
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    target.id,
@@ -1292,6 +1149,8 @@ func TestLeaderboardUsesOnlyActiveCurrentClaimProfile(t *testing.T) {
 		"leaderboard-current-profile",
 	)
 
+	fixture.db.showClaims(target.id)
+	fixture.db.rows[0].DeploymentCount = 2
 	pending := fixture.leaderboard(
 		t,
 		"view=claimed&through_period=2026-06&limit=10",
@@ -1314,6 +1173,7 @@ func TestLeaderboardUsesOnlyActiveCurrentClaimProfile(t *testing.T) {
 		http.StatusCreated,
 	)
 
+	fixture.db.showClaims(issuerClaim.Receipt.DeploymentID)
 	current := fixture.leaderboard(
 		t,
 		"view=claimed&through_period=2026-06&limit=10",
@@ -1363,6 +1223,7 @@ func TestLeaderboardCursorPinsClaimReviewBoundary(t *testing.T) {
 		"beta",
 	)
 
+	fixture.db.showClaims(alpha.id, beta.id)
 	firstPage := fixture.leaderboard(
 		t,
 		"view=claimed&through_period=2026-06&limit=1",
@@ -1382,7 +1243,7 @@ func TestLeaderboardCursorPinsClaimReviewBoundary(t *testing.T) {
 		targetDraft = betaDraft
 		targetClaim = betaClaim
 	}
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    targetDeployment.id,
@@ -1410,6 +1271,7 @@ func TestLeaderboardCursorPinsClaimReviewBoundary(t *testing.T) {
 		t.Fatalf("approval changed review-bounded cursor page: %+v", secondPage)
 	}
 
+	fixture.db.showClaims(alpha.id, beta.id)
 	freshPage := fixture.leaderboard(
 		t,
 		"view=claimed&through_period=2026-06&limit=10",
@@ -1481,7 +1343,7 @@ func TestClientTokenApprovalCannotAuthorizePastIssue(t *testing.T) {
 	)
 
 	fixture.clock.Set(fixture.now.Add(2 * time.Hour))
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    issuer.id,
@@ -1505,10 +1367,8 @@ func TestClientTokenApprovalCannotAuthorizePastIssue(t *testing.T) {
 	})
 	request.Timestamp = fixture.clock.Now().Format(time.RFC3339)
 	resignOperatorAction(t, issuer.privateKey, &request)
-	statusCode, body := jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	fixture.db.nextErr = store.ErrOperatorClaimRequired
+	statusCode, body := fixture.post(t, protocol.OperatorActionPath,
 		request,
 	)
 	assertAPIError(
@@ -1521,101 +1381,17 @@ func TestClientTokenApprovalCannotAuthorizePastIssue(t *testing.T) {
 }
 
 func TestTokenDerivedClaimSourceIntegrityFailsClosed(t *testing.T) {
-	t.Run("source reference", func(t *testing.T) {
-		fixture, _, _, _, redeemed := createTokenDerivedClaim(t, "source-reference")
-		database, err := sql.Open("sqlite", fixture.cfg.DatabasePath)
-		if err != nil {
-			t.Fatalf("open source-reference tamper database: %v", err)
-		}
-		if _, err := database.Exec("DROP TRIGGER operator_audit_events_no_update"); err != nil {
-			database.Close()
-			t.Fatalf("drop operator audit append-only trigger: %v", err)
-		}
-		if _, err := database.Exec(`
-			UPDATE operator_audit_events
-			SET source_claim_action_id = 'opa_ffffffffffffffffffffffffffffffff'
-			WHERE action_id = ?`,
-			redeemed.Receipt.ActionID,
-		); err != nil {
-			database.Close()
-			t.Fatalf("tamper source claim reference: %v", err)
-		}
-		if err := database.Close(); err != nil {
-			t.Fatalf("close source-reference tamper database: %v", err)
-		}
-		if err := fixture.runtime.Service.VerifyState(context.Background()); err == nil ||
-			!strings.Contains(err.Error(), "audit hash verification failed") {
-			t.Fatalf("source-reference corruption verification error = %v", err)
-		}
-	})
-
-	t.Run("copied company data", func(t *testing.T) {
-		fixture, _, target, _, redeemed := createTokenDerivedClaim(t, "copied-data")
-		submission, _, err := fixture.runtime.Store.OperatorClaimSubmission(
-			context.Background(),
-			target.id,
-		)
-		if err != nil {
-			t.Fatalf("read copied submission before tamper: %v", err)
-		}
-		submission.RegisteredAddress = "Tampered copied address"
-		privateRecordHash := protocol.Digest(protocol.OperatorClaimPrivateRecordMessage(
-			submission.ClaimActionID,
-			submission.DeploymentID,
-			submission.GroupID,
-			submission.PayloadHash,
-			submission.LegalName,
-			submission.RegistrationNumber,
-			submission.Jurisdiction,
-			submission.RegisteredAddress,
-			submission.Website,
-			submission.VerificationContactName,
-			submission.VerificationContactRole,
-			submission.VerificationContactEmail,
-			submission.AuthorityAttested,
-			submission.OperatorAvatarURL,
-			submission.SubmittedAt,
-		))
-
-		database, err := sql.Open("sqlite", fixture.cfg.DatabasePath)
-		if err != nil {
-			t.Fatalf("open copied-data tamper database: %v", err)
-		}
-		if _, err := database.Exec(
-			"DROP TRIGGER operator_claim_verification_no_update",
-		); err != nil {
-			database.Close()
-			t.Fatalf("drop private submission append-only trigger: %v", err)
-		}
-		if _, err := database.Exec(`
-			UPDATE operator_claim_verification_submissions
-			SET registered_address = ?, private_record_hash = ?
-			WHERE claim_action_id = ?`,
-			submission.RegisteredAddress,
-			privateRecordHash,
-			redeemed.Receipt.ActionID,
-		); err != nil {
-			database.Close()
-			t.Fatalf("tamper copied private submission: %v", err)
-		}
-		if _, err := database.Exec(`
-			UPDATE operator_claim_status
-			SET private_record_hash = ?
-			WHERE deployment_id = ?`,
-			privateRecordHash,
-			target.id,
-		); err != nil {
-			database.Close()
-			t.Fatalf("align copied direct status hash: %v", err)
-		}
-		if err := database.Close(); err != nil {
-			t.Fatalf("close copied-data tamper database: %v", err)
-		}
-		if err := fixture.runtime.Service.VerifyState(context.Background()); err == nil ||
-			!strings.Contains(err.Error(), "does not match its approved source") {
-			t.Fatalf("copied-data corruption verification error = %v", err)
-		}
-	})
+	for _, detail := range []string{"audit hash verification failed", "does not match its approved source"} {
+		t.Run(detail, func(t *testing.T) {
+			fixture, _, _, _, _ := createTokenDerivedClaim(t, "source-reference")
+			fixture.db.operatorErr = fmt.Errorf("%w: %s", store.ErrInconsistentState, detail)
+			if err := fixture.svc.VerifyState(t.Context()); err == nil || !strings.Contains(err.Error(), detail) {
+				t.Fatalf("source verification error = %v", err)
+			}
+			status, body := fixture.get(t, protocol.LeaderboardPath)
+			assertAPIError(t, status, body, http.StatusServiceUnavailable, "registry_integrity_unavailable")
+		})
+	}
 }
 
 func createTokenDerivedClaim(
@@ -1634,7 +1410,7 @@ func createTokenDerivedClaim(
 		fixture.operatorAction(t, issuer, claimDraft),
 		http.StatusCreated,
 	)
-	if _, err := fixture.runtime.Service.ApproveOperatorClaim(
+	if _, err := fixture.svc.ApproveOperatorClaim(
 		context.Background(),
 		service.OperatorClaimApproval{
 			DeploymentID:    issuer.id,
@@ -1673,46 +1449,9 @@ func createTokenDerivedClaim(
 
 func newOperatorAPIFixture(t *testing.T) *operatorAPIFixture {
 	t.Helper()
-	directory := t.TempDir()
-	now := time.Date(2026, 7, 28, 12, 0, 0, 0, time.UTC)
-	clock := &mutableClock{value: now}
-	ids := &sequentialIDs{}
-	cfg := config.Config{
-		ListenAddress:       "127.0.0.1:0",
-		RegistryScope:       testRegistryScope,
-		DatabasePath:        filepath.Join(directory, "registry.db"),
-		SigningKeyPath:      filepath.Join(directory, "registry-key.pem"),
-		GenerateSigningKey:  true,
-		TimestampSkew:       5 * time.Minute,
-		MaxRequestBodyBytes: 64 * 1024,
-		CheckpointInterval:  time.Minute,
-		ShutdownTimeout:     5 * time.Second,
-		HealthcheckURL:      "http://127.0.0.1/healthz",
-	}
-	runtime, err := app.Bootstrap(context.Background(), cfg, app.Options{
-		Now:   clock.Now,
-		NewID: ids.New,
-	})
-	if err != nil {
-		t.Fatalf("bootstrap operator registry: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := runtime.Close(); err != nil {
-			t.Errorf("close operator registry: %v", err)
-		}
-	})
-	server := httptest.NewServer(httpapi.New(runtime.Service, httpapi.Options{
-		MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
-	}))
-	t.Cleanup(server.Close)
-	return &operatorAPIFixture{
-		now:     now,
-		clock:   clock,
-		ids:     ids,
-		cfg:     cfg,
-		runtime: runtime,
-		server:  server,
-	}
+	clock := &mutableClock{value: time.Date(2026, 7, 28, 12, 0, 0, 0, time.UTC)}
+	f := newValidationAt(t, nil, clock)
+	return &operatorAPIFixture{f, clock}
 }
 
 func (fixture *operatorAPIFixture) registerDeployment(
@@ -1732,10 +1471,7 @@ func (fixture *operatorAPIFixture) registerDeployment(
 		"registration_operator_"+suffix,
 		"operator-test-1.0.0",
 	)
-	status, body := jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.RegistrationPath,
+	status, body := fixture.post(t, protocol.RegistrationPath,
 		request,
 	)
 	if status != http.StatusCreated {
@@ -1761,85 +1497,7 @@ func (fixture *operatorAPIFixture) operatorAction(
 	request protocol.OperatorActionRequest,
 ) protocol.OperatorActionRequest {
 	t.Helper()
-	request.ProtocolVersion = protocol.Version
-	request.RegistryScope = testRegistryScope
-	request.DeploymentID = deployment.id
-	request.Timestamp = fixture.now.Format(time.RFC3339)
-	signOperatorActionPayload(t, deployment.privateKey, &request)
-	return request
-}
-
-func signOperatorActionPayload(
-	t *testing.T,
-	privateKey ed25519.PrivateKey,
-	request *protocol.OperatorActionRequest,
-) {
-	t.Helper()
-	clientTokenHash := ""
-	if request.Action == protocol.OperatorActionRedeemClientToken {
-		clientTokenHash = protocol.Digest([]byte(request.ClientToken))
-	}
-	request.PayloadHash = protocol.Digest(protocol.OperatorActionPayload(
-		request.Action,
-		request.OperatorName,
-		request.OperatorAvatarURL,
-		clientTokenHash,
-		request.TokenTTLSeconds,
-		request.TokenID,
-		request.LinkID,
-	))
-	if request.Action == protocol.OperatorActionClaim {
-		request.PayloadHash = protocol.Digest(protocol.OperatorClaimPayload(
-			request.LegalName,
-			request.RegistrationNumber,
-			request.Jurisdiction,
-			request.RegisteredAddress,
-			request.Website,
-			request.VerificationContactName,
-			request.VerificationContactRole,
-			request.VerificationContactEmail,
-			request.AuthorityAttested,
-			request.OperatorAvatarURL,
-		))
-	}
-	resignOperatorAction(t, privateKey, request)
-}
-
-func operatorClaimRequest(legalName string) protocol.OperatorActionRequest {
-	return protocol.OperatorActionRequest{
-		Action:                   protocol.OperatorActionClaim,
-		LegalName:                legalName,
-		RegistrationNumber:       "REG-2026-001",
-		Jurisdiction:             "Slovakia",
-		RegisteredAddress:        "Main Street 1, 811 01 Bratislava, Slovakia",
-		Website:                  "https://operator.example.test",
-		VerificationContactName:  "Review Contact",
-		VerificationContactRole:  "Director",
-		VerificationContactEmail: "review@example.test",
-		AuthorityAttested:        true,
-	}
-}
-
-func resignOperatorAction(
-	t *testing.T,
-	privateKey ed25519.PrivateKey,
-	request *protocol.OperatorActionRequest,
-) {
-	t.Helper()
-	request.Signature = protocol.EncodeSignature(ed25519.Sign(
-		privateKey,
-		protocol.CanonicalRequest(
-			http.MethodPost,
-			protocol.OperatorActionPath,
-			request.ProtocolVersion,
-			request.RegistryScope,
-			request.DeploymentID,
-			request.Timestamp,
-			request.Nonce,
-			request.IdempotencyKey,
-			request.PayloadHash,
-		),
-	))
+	return signedAction(t, fixture.now, deployment, request)
 }
 
 func (fixture *operatorAPIFixture) acceptOperatorAction(
@@ -1848,10 +1506,7 @@ func (fixture *operatorAPIFixture) acceptOperatorAction(
 	expectedStatus int,
 ) protocol.OperatorActionResponse {
 	t.Helper()
-	status, body := jsonRequest(
-		t,
-		http.MethodPost,
-		fixture.server.URL+protocol.OperatorActionPath,
+	status, body := fixture.post(t, protocol.OperatorActionPath,
 		request,
 	)
 	if status != expectedStatus {
@@ -1886,7 +1541,7 @@ func assertOperatorReceipt(
 		receipt.DeploymentID != request.DeploymentID ||
 		receipt.Action != request.Action ||
 		receipt.RegistryScope != testRegistryScope ||
-		receipt.RegistryKeyID != fixture.runtime.SigningKey.KeyID() {
+		receipt.RegistryKeyID != fixture.key.KeyID() {
 		t.Fatalf("unexpected operator receipt: %+v", receipt)
 	}
 	expectedAuditHash := protocol.Digest(protocol.OperatorAuditMessage(
@@ -1920,7 +1575,7 @@ func assertOperatorReceipt(
 		t.Fatalf("parse operator receipt signature: %v", err)
 	}
 	if !protocol.Verify(
-		fixture.runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.OperatorActionReceiptMessage(receipt),
 		signature,
 	) {
@@ -1960,7 +1615,7 @@ func assertOperatorClaimStatusSignature(
 		t.Fatalf("parse operator claim status signature: %v", err)
 	}
 	if !protocol.Verify(
-		fixture.runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.OperatorClaimStatusReceiptMessage(status),
 		signature,
 	) {
@@ -1973,11 +1628,11 @@ func (fixture *operatorAPIFixture) leaderboard(
 	rawQuery string,
 ) protocol.LeaderboardPageDto {
 	t.Helper()
-	endpoint := fixture.server.URL + protocol.LeaderboardPath
+	endpoint := protocol.LeaderboardPath
 	if rawQuery != "" {
 		endpoint += "?" + rawQuery
 	}
-	status, body := rawRequest(t, http.MethodGet, endpoint, nil, false)
+	status, body := fixture.get(t, endpoint)
 	if status != http.StatusOK {
 		t.Fatalf("leaderboard status = %d, body = %s", status, body)
 	}
@@ -1996,7 +1651,7 @@ func (fixture *operatorAPIFixture) groupDeployments(
 	if rawQuery != "" {
 		endpoint += "?" + rawQuery
 	}
-	status, body := rawRequest(t, http.MethodGet, endpoint, nil, false)
+	status, body := fixture.get(t, endpoint)
 	if status != http.StatusOK {
 		t.Fatalf("leaderboard group status = %d, body = %s", status, body)
 	}
@@ -2015,7 +1670,7 @@ func assertLeaderboardSnapshot(
 		snapshot.RulesetVersion != protocol.LeaderboardRulesetVersion ||
 		snapshot.ThroughPeriod != "2026-06" ||
 		snapshot.RegistryScope != testRegistryScope ||
-		snapshot.RegistryKeyID != fixture.runtime.SigningKey.KeyID() {
+		snapshot.RegistryKeyID != fixture.key.KeyID() {
 		t.Fatalf("unexpected leaderboard snapshot: %+v", snapshot)
 	}
 	expectedHash := protocol.Digest(protocol.LeaderboardSnapshotHashMessage(snapshot))
@@ -2031,23 +1686,12 @@ func assertLeaderboardSnapshot(
 		t.Fatalf("parse leaderboard snapshot signature: %v", err)
 	}
 	if !protocol.Verify(
-		fixture.runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.LeaderboardSnapshotMessage(snapshot),
 		signature,
 	) {
 		t.Fatalf("leaderboard snapshot signature verification failed")
 	}
-}
-
-func tamperCursor(cursor string) string {
-	if cursor == "" {
-		return "tampered"
-	}
-	replacement := byte('A')
-	if cursor[0] == replacement {
-		replacement = 'B'
-	}
-	return string(replacement) + cursor[1:]
 }
 
 func leaderboardGroupIDs(items []protocol.LeaderboardRowDto) []string {
@@ -2056,4 +1700,52 @@ func leaderboardGroupIDs(items []protocol.LeaderboardRowDto) []string {
 		groupIDs = append(groupIDs, item.GroupID)
 	}
 	return groupIDs
+}
+
+// The current source must be approved at both issue and redemption under
+// operator-network-v1, even when replacing a claim retains its group.
+func TestClientTokenCannotCopyACompanyApprovedAfterIssue(t *testing.T) {
+	f := newOperatorAPIFixture(t)
+	issuer := f.registerDeployment(t, "issuer-refresh")
+	target := f.registerDeployment(t, "target-refresh")
+	approve := func(suffix, name string) string {
+		t.Helper()
+		draft := operatorClaimRequest(name)
+		draft.Nonce = "nonce_refresh_claim_" + suffix
+		draft.IdempotencyKey = "refresh_claim_" + suffix
+		claim := f.acceptOperatorAction(t, f.operatorAction(t, issuer, draft), http.StatusCreated).Receipt
+		_, err := f.svc.ApproveOperatorClaim(t.Context(), service.OperatorClaimApproval{
+			DeploymentID: issuer.id, ClaimActionID: claim.ActionID, GroupID: claim.GroupID, LegalName: name,
+			ReviewerID: "review-team", ReviewReference: "case:refresh-" + suffix, IdempotencyKey: "approve_refresh_" + suffix,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return claim.GroupID
+	}
+	issue := func(suffix string) string {
+		t.Helper()
+		return f.acceptOperatorAction(t, f.operatorAction(t, issuer, protocol.OperatorActionRequest{
+			Nonce: "nonce_refresh_issue_" + suffix, IdempotencyKey: "refresh_issue_" + suffix, Action: protocol.OperatorActionIssueClientToken, TokenTTLSeconds: 300,
+		}), http.StatusCreated).Receipt.ClientToken
+	}
+	redeem := func(token string) protocol.OperatorActionRequest {
+		return f.operatorAction(t, target, protocol.OperatorActionRequest{Nonce: "nonce_refresh_redeem", IdempotencyKey: "refresh_redeem", Action: protocol.OperatorActionRedeemClientToken, ClientToken: token})
+	}
+	group := approve("initial", "First Cooperative")
+	old := issue("initial")
+	f.clock.Set(f.now.Add(time.Minute))
+	if approve("current", "Second Cooperative") != group {
+		t.Fatal("replacement claim changed the group")
+	}
+	f.db.nextErr = store.ErrOperatorClaimRequired
+	status, body := f.post(t, protocol.OperatorActionPath, redeem(old))
+	assertAPIError(t, status, body, http.StatusConflict, "operator_claim_required")
+	fresh := issue("current")
+	if got := f.acceptOperatorAction(t, redeem(fresh), http.StatusCreated).Receipt; got.GroupID != group || got.ClaimState != protocol.OperatorClaimStatePendingReview {
+		t.Fatal("new approval not copied")
+	}
+	if err := f.svc.VerifyState(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 }

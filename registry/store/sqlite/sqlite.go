@@ -1,11 +1,12 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,24 +21,58 @@ type Store struct {
 	db *sql.DB
 }
 
+// Leave room for a lookahead row without preallocating arbitrarily
+// large slices for direct store calls. The service pages at most 200 rows.
+func pageCapacity(limit int) (int, error) {
+	if limit < 1 || limit == math.MaxInt {
+		return 0, fmt.Errorf("invalid page size %d", limit)
+	}
+	return min(limit, 200), nil
+}
+
+type databaseFiles struct {
+	resolve    func(string) (string, error)
+	connect    func(string, string) (*sql.DB, error)
+	migrations fs.FS
+}
+
+func localDatabase() databaseFiles {
+	return databaseFiles{resolve: filepath.Abs, connect: sql.Open, migrations: migrationFiles}
+}
+
 func Open(path string) (*Store, error) {
-	absolutePath, err := filepath.Abs(path)
+	return localDatabase().open(path, true, nil)
+}
+
+func (files databaseFiles) open(path string, create bool, expected *store.RegistryIdentity) (*Store, error) {
+	absolutePath, err := files.resolve(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve SQLite database path: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(absolutePath), 0o700); err != nil {
-		return nil, fmt.Errorf("create SQLite database directory: %w", err)
-	}
-
 	dsnURL := url.URL{Scheme: "file", Path: absolutePath}
 	query := dsnURL.Query()
+	if create {
+		if err := os.MkdirAll(filepath.Dir(absolutePath), 0o700); err != nil {
+			return nil, fmt.Errorf("create SQLite database directory: %w", err)
+		}
+	} else {
+		current, err := files.inspect(absolutePath)
+		if err != nil {
+			return nil, err
+		}
+		if expected != nil && !current.Matches(*expected) {
+			return nil, fmt.Errorf("%w: configured database, scope, and signing key identity do not match", store.ErrInconsistentState)
+		}
+		// If the file disappears after preflight, never create a replacement.
+		query.Set("mode", "rw")
+	}
 	query.Add("_pragma", "busy_timeout(5000)")
 	query.Add("_pragma", "foreign_keys(1)")
 	query.Add("_pragma", "journal_mode(WAL)")
 	query.Add("_pragma", "synchronous(FULL)")
 	dsnURL.RawQuery = query.Encode()
 
-	db, err := sql.Open("sqlite", dsnURL.String())
+	db, err := files.connect("sqlite", dsnURL.String())
 	if err != nil {
 		return nil, fmt.Errorf("open SQLite database: %w", err)
 	}
@@ -51,7 +86,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("ping SQLite database: %w", err)
 	}
-	if err := migrate(ctx, db); err != nil {
+	if err := migrate(ctx, db, files.migrations); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -70,20 +105,31 @@ func Open(path string) (*Store, error) {
 // for an existing initialized identity using a read-only connection before the
 // ordinary migration/open path is allowed to make any changes.
 func OpenExisting(path string) (*Store, error) {
-	if _, err := InspectExistingRegistryIdentity(path); err != nil {
-		return nil, err
-	}
-	return Open(path)
+	return localDatabase().open(path, false, nil)
+}
+
+// OpenMatching checks the configured identity on the read-only connection
+// before any migrations or journal changes are allowed.
+func OpenMatching(path string, expected store.RegistryIdentity) (*Store, error) {
+	return localDatabase().open(path, false, &expected)
 }
 
 // InspectExistingRegistryIdentity reads the existing identity without running
 // migrations or changing SQLite pragmas. Operational callers use it to verify
 // the configured key/scope before allowing OpenExisting to mutate schema.
 func InspectExistingRegistryIdentity(path string) (store.RegistryIdentity, error) {
-	absolutePath, err := filepath.Abs(path)
+	return localDatabase().inspectPath(path)
+}
+
+func (files databaseFiles) inspectPath(path string) (store.RegistryIdentity, error) {
+	absolutePath, err := files.resolve(path)
 	if err != nil {
 		return store.RegistryIdentity{}, fmt.Errorf("resolve SQLite database path: %w", err)
 	}
+	return files.inspect(absolutePath)
+}
+
+func (files databaseFiles) inspect(absolutePath string) (store.RegistryIdentity, error) {
 	info, err := os.Lstat(absolutePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -105,14 +151,21 @@ func InspectExistingRegistryIdentity(path string) (store.RegistryIdentity, error
 	query := dsnURL.Query()
 	query.Add("mode", "ro")
 	dsnURL.RawQuery = query.Encode()
-	preflight, err := sql.Open("sqlite", dsnURL.String())
+	preflight, err := files.connect("sqlite", dsnURL.String())
 	if err != nil {
 		return store.RegistryIdentity{}, fmt.Errorf(
 			"inspect existing SQLite database: %w",
 			err,
 		)
 	}
-	defer preflight.Close()
+	persisted, inspectErr := readExistingIdentity(preflight, absolutePath)
+	if err := preflight.Close(); err != nil {
+		return store.RegistryIdentity{}, fmt.Errorf("close registry database preflight: %w", err)
+	}
+	return persisted, inspectErr
+}
+
+func readExistingIdentity(preflight *sql.DB, absolutePath string) (store.RegistryIdentity, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var identityTableCount int
@@ -164,12 +217,6 @@ func InspectExistingRegistryIdentity(path string) (store.RegistryIdentity, error
 			absolutePath,
 		)
 	}
-	if err := preflight.Close(); err != nil {
-		return store.RegistryIdentity{}, fmt.Errorf(
-			"close registry database preflight: %w",
-			err,
-		)
-	}
 	return persisted, nil
 }
 
@@ -182,64 +229,70 @@ func (sqliteStore *Store) Ping(ctx context.Context) error {
 }
 
 func (sqliteStore *Store) PersistentStateIsPristine(ctx context.Context) (bool, error) {
-	var recordCount int64
+	var hasRecords bool
 	if err := sqliteStore.db.QueryRowContext(ctx, `
-		SELECT
-			(SELECT COUNT(*) FROM registry_identity) +
-			(SELECT COUNT(*) FROM deployments) +
-			(SELECT COUNT(*) FROM used_nonces) +
-			(SELECT COUNT(*) FROM idempotency_records) +
-			(SELECT COUNT(*) FROM ledger_entries) +
-			(SELECT COUNT(*) FROM ledger_merkle_nodes) +
-			(SELECT COUNT(*) FROM ledger_weight_rows) +
-				(SELECT COUNT(*) FROM mau_batches) +
-				(SELECT COUNT(*) FROM revenue_batches) +
-				(SELECT COUNT(*) FROM revenue_query_rows) +
-				(SELECT COUNT(*) FROM settlements) +
-				(SELECT COUNT(*) FROM settlement_revenue_sources) +
-				(SELECT COUNT(*) FROM settlement_ttm_months) +
-				(SELECT COUNT(*) FROM settlement_weight_sources) +
-				(SELECT COUNT(*) FROM settlement_beneficiary_deployments) +
-				(SELECT COUNT(*) FROM settlement_allocations) +
-				(SELECT COUNT(*) FROM checkpoints) +
-			(SELECT COUNT(*) FROM operator_audit_events) +
-			(SELECT COUNT(*) FROM operator_action_nonces) +
-			(SELECT COUNT(*) FROM operator_network_state_rows) +
-			(SELECT COUNT(*) FROM announcements) +
-			(SELECT COUNT(*) FROM registry_case_events) +
-			(SELECT COUNT(*) FROM registry_cases) +
-			(SELECT COUNT(*) FROM exit_reviews) +
-			(SELECT COUNT(*) FROM exit_review_deployments) +
-			(SELECT COUNT(*) FROM exit_review_settlement_boundaries) +
-			(SELECT COUNT(*) FROM exit_review_events) +
-			(SELECT COUNT(*) FROM exit_review_state_rows) +
-			(SELECT COUNT(*) FROM ownership_transfers) +
-			(SELECT COUNT(*) FROM ownership_transfer_events) +
-			(SELECT COUNT(*) FROM ownership_transfer_state_rows) +
-			(SELECT COUNT(*) FROM ownership_transfer_memberships) +
-			(SELECT COUNT(*) FROM exit_allocations) +
-			(SELECT COUNT(*) FROM exit_allocation_settlement_sources) +
-			(SELECT COUNT(*) FROM exit_allocation_currency_allocations) +
-			(SELECT COUNT(*) FROM exit_allocation_events) +
-			(SELECT COUNT(*) FROM exit_allocation_state_rows) +
-			(SELECT COUNT(*) FROM global_identity_voprf_keys) +
-			(SELECT COUNT(*) FROM global_identity_evaluations) +
-			(SELECT COUNT(*) FROM global_identities) +
-			(SELECT COUNT(*) FROM global_identity_aliases) +
-			(SELECT COUNT(*) FROM global_identity_events) +
-			(SELECT COUNT(*) FROM global_identity_links) +
-			(SELECT COUNT(*) FROM global_identity_link_history) +
-				(SELECT COUNT(*) FROM global_identity_presence_batches) +
-				(SELECT COUNT(*) FROM global_identity_presence_items) +
-				(SELECT COUNT(*) FROM global_identity_presence_submissions) +
-				(SELECT COUNT(*) FROM global_identity_presence_chunks) +
-				(SELECT COUNT(*) FROM global_identity_presence_chunk_items) +
-				(SELECT COUNT(*) FROM global_identity_presence_completions) +
-				(SELECT COUNT(*) FROM global_identity_dedup_snapshots) +
-			(SELECT COUNT(*) FROM demo_seed_metadata)`).Scan(&recordCount); err != nil {
+		SELECT EXISTS (
+			SELECT 1 FROM registry_identity
+			UNION ALL SELECT 1 FROM deployments
+			UNION ALL SELECT 1 FROM used_nonces
+			UNION ALL SELECT 1 FROM idempotency_records
+			UNION ALL SELECT 1 FROM ledger_entries
+			UNION ALL SELECT 1 FROM ledger_merkle_nodes
+			UNION ALL SELECT 1 FROM ledger_weight_rows
+			UNION ALL SELECT 1 FROM mau_batches
+			UNION ALL SELECT 1 FROM revenue_batches
+			UNION ALL SELECT 1 FROM revenue_query_rows
+			UNION ALL SELECT 1 FROM settlements
+			UNION ALL SELECT 1 FROM settlement_revenue_sources
+			UNION ALL SELECT 1 FROM settlement_ttm_months
+			UNION ALL SELECT 1 FROM settlement_weight_sources
+			UNION ALL SELECT 1 FROM settlement_beneficiary_deployments
+			UNION ALL SELECT 1 FROM settlement_allocations
+			UNION ALL SELECT 1 FROM checkpoints
+			UNION ALL SELECT 1 FROM operator_audit_events
+			UNION ALL SELECT 1 FROM operator_action_nonces
+			UNION ALL SELECT 1 FROM operator_network_state_rows
+			UNION ALL SELECT 1 FROM operator_claim_verification_submissions
+			UNION ALL SELECT 1 FROM operator_claim_reviews
+			UNION ALL SELECT 1 FROM operator_claim_status
+			UNION ALL SELECT 1 FROM operator_claim_eligibility_events
+			UNION ALL SELECT 1 FROM operator_claim_eligibility_current
+			UNION ALL SELECT 1 FROM announcements
+			UNION ALL SELECT 1 FROM registry_case_events
+			UNION ALL SELECT 1 FROM registry_cases
+			UNION ALL SELECT 1 FROM exit_reviews
+			UNION ALL SELECT 1 FROM exit_review_deployments
+			UNION ALL SELECT 1 FROM exit_review_settlement_boundaries
+			UNION ALL SELECT 1 FROM exit_review_events
+			UNION ALL SELECT 1 FROM exit_review_state_rows
+			UNION ALL SELECT 1 FROM ownership_transfers
+			UNION ALL SELECT 1 FROM ownership_transfer_events
+			UNION ALL SELECT 1 FROM ownership_transfer_state_rows
+			UNION ALL SELECT 1 FROM ownership_transfer_memberships
+			UNION ALL SELECT 1 FROM exit_allocations
+			UNION ALL SELECT 1 FROM exit_allocation_settlement_sources
+			UNION ALL SELECT 1 FROM exit_allocation_currency_allocations
+			UNION ALL SELECT 1 FROM exit_allocation_events
+			UNION ALL SELECT 1 FROM exit_allocation_state_rows
+			UNION ALL SELECT 1 FROM global_identity_voprf_keys
+			UNION ALL SELECT 1 FROM global_identity_evaluations
+			UNION ALL SELECT 1 FROM global_identities
+			UNION ALL SELECT 1 FROM global_identity_aliases
+			UNION ALL SELECT 1 FROM global_identity_events
+			UNION ALL SELECT 1 FROM global_identity_links
+			UNION ALL SELECT 1 FROM global_identity_link_history
+			UNION ALL SELECT 1 FROM global_identity_presence_batches
+			UNION ALL SELECT 1 FROM global_identity_presence_items
+			UNION ALL SELECT 1 FROM global_identity_presence_submissions
+			UNION ALL SELECT 1 FROM global_identity_presence_chunks
+			UNION ALL SELECT 1 FROM global_identity_presence_chunk_items
+			UNION ALL SELECT 1 FROM global_identity_presence_completions
+			UNION ALL SELECT 1 FROM global_identity_dedup_snapshots
+			UNION ALL SELECT 1 FROM demo_seed_metadata
+		)`).Scan(&hasRecords); err != nil {
 		return false, fmt.Errorf("inspect registry persistent state: %w", err)
 	}
-	return recordCount == 0, nil
+	return !hasRecords, nil
 }
 
 func (sqliteStore *Store) RegistryIdentity(ctx context.Context) (*store.RegistryIdentity, error) {
@@ -269,10 +322,7 @@ func (sqliteStore *Store) EnsureRegistryIdentity(ctx context.Context, expected s
 		return err
 	}
 	if current != nil {
-		if current.ProtocolVersion != expected.ProtocolVersion ||
-			current.RegistryScope != expected.RegistryScope ||
-			current.RegistryKeyID != expected.RegistryKeyID ||
-			!bytes.Equal(current.PublicKeyDER, expected.PublicKeyDER) {
+		if !current.Matches(expected) {
 			return store.ErrRegistryKeyMismatch
 		}
 		return nil
@@ -290,11 +340,7 @@ func (sqliteStore *Store) EnsureRegistryIdentity(ctx context.Context, expected s
 	if err != nil {
 		// A concurrent first start may have inserted it. Re-read before failing.
 		current, readErr := sqliteStore.RegistryIdentity(ctx)
-		if readErr == nil && current != nil &&
-			current.ProtocolVersion == expected.ProtocolVersion &&
-			current.RegistryScope == expected.RegistryScope &&
-			current.RegistryKeyID == expected.RegistryKeyID &&
-			bytes.Equal(current.PublicKeyDER, expected.PublicKeyDER) {
+		if readErr == nil && current != nil && current.Matches(expected) {
 			return nil
 		}
 		return fmt.Errorf("persist registry identity: %w", err)

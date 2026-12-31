@@ -3,7 +3,6 @@ package sqlite
 import (
 	"context"
 	"crypto/ed25519"
-	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
@@ -53,7 +52,8 @@ func (sqliteStore *Store) verifyRevenueBatches(
 			l.entry_hash,
 			l.accepted_at
 		FROM revenue_batches b
-		JOIN ledger_entries l ON l.ledger_index = b.ledger_index
+		-- An orphan must reach the audit so a missing ledger row fails the scan.
+		LEFT JOIN ledger_entries l ON l.ledger_index = b.ledger_index
 		ORDER BY b.deployment_id, b.period, b.revision`)
 	if err != nil {
 		return nil, inconsistent("read revenue batches for verification", err)
@@ -140,7 +140,7 @@ func (sqliteStore *Store) verifyRevenueBatches(
 		if batch.record.Kind != protocol.RevenueKind ||
 			batch.record.RulesetVersion != protocol.RevenueRulesetVersion ||
 			batch.record.CommissionRateBasisPoints != protocol.RevenueCommissionBasisPoints ||
-			!validRevenuePeriod(batch.record.Period) ||
+			!protocol.ValidRevenuePeriod(batch.record.Period) ||
 			batch.record.Revision < 1 ||
 			batch.record.CurrencyCount < 0 ||
 			batch.record.CurrencyCount > protocol.MaximumRevenueCurrencyRows {
@@ -267,9 +267,6 @@ func (sqliteStore *Store) verifyRevenueBatches(
 	}
 	if err := rows.Err(); err != nil {
 		return nil, inconsistent("iterate revenue batches for verification", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent("close revenue batch verification rows", err)
 	}
 
 	var ledgerCount int
@@ -482,25 +479,5 @@ func (sqliteStore *Store) verifyRevenueQueryRows(
 
 func validRevenueCurrency(currency protocol.RevenueCurrency) bool {
 	fractionDigits, ok := protocol.ISO4217FractionDigits(currency.CurrencyCode)
-	return ok &&
-		fractionDigits == currency.FractionDigits &&
-		currency.CapturedMinor >= 0 &&
-		currency.CapturedMinor <= protocol.MaximumRevenueMinor &&
-		currency.RefundedMinor >= 0 &&
-		currency.RefundedMinor <= currency.CapturedMinor &&
-		currency.NetMinor == currency.CapturedMinor-currency.RefundedMinor &&
-		currency.NetMinor <= protocol.MaximumRevenueMinor &&
-		currency.CommissionBasisMinor == currency.NetMinor &&
-		currency.EstimatedCommissionMinor ==
-			protocol.RevenueCommissionMinor(currency.CommissionBasisMinor) &&
-		currency.PaymentCount >= 0 &&
-		currency.PaymentCount <= protocol.MaximumRevenuePaymentCount
-}
-
-func validRevenuePeriod(value string) bool {
-	if len(value) != len("2006-01-02") {
-		return false
-	}
-	parsed, err := time.Parse("2006-01-02", value)
-	return err == nil && parsed.Format("2006-01-02") == value
+	return ok && fractionDigits == currency.FractionDigits && currency.ValidAmounts()
 }

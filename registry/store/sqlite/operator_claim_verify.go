@@ -3,7 +3,6 @@ package sqlite
 import (
 	"context"
 	"crypto/ed25519"
-	"sort"
 	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
@@ -53,15 +52,12 @@ func (sqliteStore *Store) operatorClaimSubmissions(
 
 func (sqliteStore *Store) verifyOperatorClaimReviews(
 	ctx context.Context,
-	actions map[string]verifiedOperatorAction,
+	history *verifiedOperatorHistory,
 	registryPublicKey []byte,
 	registryKeyID string,
 	registryScope string,
 ) error {
-	submissions, err := sqliteStore.operatorClaimSubmissions(ctx)
-	if err != nil {
-		return err
-	}
+	actions, submissions := history.byID, history.submissions
 	reviews, err := sqliteStore.verifiedOperatorClaimReviewRows(
 		ctx,
 		actions,
@@ -73,7 +69,7 @@ func (sqliteStore *Store) verifyOperatorClaimReviews(
 	if err != nil {
 		return err
 	}
-	if err := verifyOperatorActionSemantics(actions, submissions, reviews); err != nil {
+	if err := verifyOperatorActionSemantics(history.ordered, submissions, reviews); err != nil {
 		return err
 	}
 	eligibilities, err := sqliteStore.verifiedOperatorClaimEligibilityRows(
@@ -90,7 +86,7 @@ func (sqliteStore *Store) verifyOperatorClaimReviews(
 	}
 	return sqliteStore.verifyOperatorClaimStatusRows(
 		ctx,
-		actions,
+		history.ordered,
 		submissions,
 		reviews,
 		eligibilities,
@@ -110,25 +106,18 @@ type verifiedOperatorDeploymentState struct {
 }
 
 type verifiedOperatorTokenState struct {
-	Issue    store.OperatorAuditEvent
-	Legacy   bool
-	Revoked  bool
-	Redeemed bool
+	ClaimActionID string
+	Issue         store.OperatorAuditEvent
+	Legacy        bool
+	Revoked       bool
+	Redeemed      bool
 }
 
 func verifyOperatorActionSemantics(
-	actions map[string]verifiedOperatorAction,
+	ordered []store.OperatorAuditEvent,
 	submissions map[string]store.OperatorClaimSubmission,
 	reviews map[string]store.OperatorClaimReview,
 ) error {
-	ordered := make([]store.OperatorAuditEvent, 0, len(actions))
-	for _, action := range actions {
-		ordered = append(ordered, action.event)
-	}
-	sort.Slice(ordered, func(left, right int) bool {
-		return ordered[left].AuditIndex < ordered[right].AuditIndex
-	})
-
 	deployments := make(map[string]verifiedOperatorDeploymentState)
 	tokens := make(map[string]verifiedOperatorTokenState)
 	tokenHashes := make(map[string]string)
@@ -197,8 +186,9 @@ func verifyOperatorActionSemantics(
 				)
 			}
 			tokens[event.TokenID] = verifiedOperatorTokenState{
-				Issue:  event,
-				Legacy: legacy,
+				Issue:         event,
+				ClaimActionID: state.ClaimActionID,
+				Legacy:        legacy,
 			}
 			tokenHashes[event.ClientTokenHash] = event.TokenID
 		case protocol.OperatorActionRevokeClientToken:
@@ -236,14 +226,9 @@ func verifyOperatorActionSemantics(
 					event.ActionID,
 				)
 			}
-			source, approved, legacy := verifiedApprovedOperatorSource(
-				issuerState,
-				event.AcceptedAt,
-				submissions,
-				reviews,
-			)
-			if (!approved && !(legacy && token.Legacy)) ||
-				(approved && source.GroupID != token.Issue.GroupID) {
+			// Issuance already verified this immutable submission and its review.
+			// A replacement claim invalidates the token, even in the same second.
+			if token.ClaimActionID != issuerState.ClaimActionID {
 				return inconsistentMessage(
 					"operator token redemption %s is not authorized by the issuer claim",
 					event.ActionID,
@@ -251,8 +236,9 @@ func verifyOperatorActionSemantics(
 			}
 			copied, tokenDerivedClaim := submissions[event.ActionID]
 			if tokenDerivedClaim {
+				source := submissions[token.ClaimActionID]
 				if state.Claimed ||
-					!approved ||
+					token.Legacy ||
 					(event.SourceClaimActionID != "" &&
 						(event.SourceClaimActionID != source.ClaimActionID ||
 							event.SourcePrivateRecordHash != source.PrivateRecordHash)) ||
@@ -510,18 +496,11 @@ func (sqliteStore *Store) verifiedOperatorClaimReviewRows(
 
 func (sqliteStore *Store) verifyOperatorClaimStatusRows(
 	ctx context.Context,
-	actions map[string]verifiedOperatorAction,
+	ordered []store.OperatorAuditEvent,
 	submissions map[string]store.OperatorClaimSubmission,
 	reviews map[string]store.OperatorClaimReview,
 	eligibilities map[string]store.OperatorClaimEligibility,
 ) error {
-	ordered := make([]store.OperatorAuditEvent, 0, len(actions))
-	for _, action := range actions {
-		ordered = append(ordered, action.event)
-	}
-	sort.Slice(ordered, func(left, right int) bool {
-		return ordered[left].AuditIndex < ordered[right].AuditIndex
-	})
 	expected := make(map[string]store.OperatorClaimStatus)
 	for _, event := range ordered {
 		switch event.Action {
@@ -579,29 +558,12 @@ func (sqliteStore *Store) verifyOperatorClaimStatusRows(
 				}
 				status.UpdatedAt = review.ReviewedAt
 			}
-			expected[deploymentID] = status
 		}
-	}
-	for deploymentID, status := range expected {
-		status.EligibilityState = protocol.OperatorEligibilityInactive
-		status.EligibilityHash =
-			protocol.OperatorClaimEligibilityZeroHash
-		if status.VerificationState ==
-			protocol.OperatorClaimStateApproved {
-			status.EligibilityState = protocol.OperatorEligibilityActive
-		}
-		if eligibility, exists := eligibilities[status.ClaimActionID]; exists {
-			status.EligibilityID = eligibility.EligibilityID
-			status.EligibilityIndex = eligibility.EligibilityIndex
-			status.EligibilityHash = eligibility.EligibilityHash
-			if status.VerificationState ==
-				protocol.OperatorClaimStateApproved &&
-				eligibility.Decision ==
-					protocol.OperatorClaimEligibilitySuspend {
-				status.EligibilityState =
-					protocol.OperatorEligibilitySuspended
-			}
-		}
+		current := expectedOperatorClaimEligibilityCurrent(status, eligibilities[status.ClaimActionID])
+		status.EligibilityState = current.EligibilityState
+		status.EligibilityID = current.EligibilityID
+		status.EligibilityIndex = current.EligibilityIndex
+		status.EligibilityHash = current.EligibilityHash
 		expected[deploymentID] = status
 	}
 

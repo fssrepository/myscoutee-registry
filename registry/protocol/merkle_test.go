@@ -178,3 +178,120 @@ func testConsistencyPath(
 	testConsistencyPath(t, entries[split:], oldSize-split, false, path)
 	*path = append(*path, testMerkleRoot(t, entries[:split]))
 }
+
+func TestMerkleSplitPoint(t *testing.T) {
+	for _, tc := range []struct{ size, want int64 }{
+		{0, 0}, {1, 0}, {2, 1}, {3, 2}, {4, 2}, {5, 4}, {1 << 62, 1 << 61}, {1<<62 + 1, 1 << 62}, {1<<63 - 1, 1 << 62},
+	} {
+		if got := MerkleSplitPoint(tc.size); got != tc.want {
+			t.Fatalf("split of %d: got %d, want %d", tc.size, got, tc.want)
+		}
+	}
+}
+
+func TestMerkleProofInputValidation(t *testing.T) {
+	if leaf, err := MerkleLeafHash("sha256:invalid"); err == nil || leaf != "" {
+		t.Fatal(leaf, err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, der, err := EncodePublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := []string{Digest([]byte("a")), Digest([]byte("b")), Digest([]byte("c")), Digest([]byte("d"))}
+	head := MerkleTreeHead{ProtocolVersion: Version, RegistryScope: "example:ledger", RegistryKeyID: RegistryKeyID(der), RegistryPublicKey: encoded, GeneratedAt: "2026-07-29T03:00:00Z", TreeSize: 4, RootHash: testMerkleRoot(t, entries)}
+	head.Signature = EncodeSignature(ed25519.Sign(priv, MerkleTreeHeadMessage(head)))
+	for name, change := range map[string]func(*MerkleTreeHead){
+		"protocol":         func(h *MerkleTreeHead) { h.ProtocolVersion = "unsupported" },
+		"scope":            func(h *MerkleTreeHead) { h.RegistryScope = ".bad" },
+		"size":             func(h *MerkleTreeHead) { h.TreeSize = -1 },
+		"root":             func(h *MerkleTreeHead) { h.RootHash = "bad" },
+		"key":              func(h *MerkleTreeHead) { h.RegistryPublicKey = "invalid" },
+		"key id":           func(h *MerkleTreeHead) { h.RegistryKeyID = "other" },
+		"signature format": func(h *MerkleTreeHead) { h.Signature = "invalid" },
+		"signed timestamp": func(h *MerkleTreeHead) { h.GeneratedAt = "2026-07-30T00:00:00Z" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := head
+			change(&h)
+			if VerifyMerkleInclusionProof(MerkleInclusionProof{TreeHead: h}) == nil || VerifyMerkleConsistencyProof(MerkleConsistencyProof{TreeHead: h, OldRootHash: MerkleEmptyRoot()}) == nil {
+				t.Fatal("invalid tree head accepted")
+			}
+			if err := VerifyMerkleTreeHead(h); err == nil {
+				t.Fatal("invalid tree head accepted")
+			}
+		})
+	}
+	for _, args := range [][2]string{{"bad", head.RootHash}, {head.RootHash, "bad"}} {
+		if _, err := MerkleNodeHash(args[0], args[1]); err == nil {
+			t.Fatal("invalid node accepted")
+		}
+	}
+	for _, i := range []int{0, 3} {
+		p := MerkleInclusionProof{TreeHead: head, LedgerIndex: int64(i + 1), LedgerEntryHash: entries[i], LeafHash: testMerkleRoot(t, entries[i:i+1])}
+		testInclusionPath(t, entries, i, &p.AuditPath)
+		if err := VerifyMerkleInclusionProof(p); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range [][]string{nil, p.AuditPath[:1], {"malformed"}, append(p.AuditPath, head.RootHash)} {
+			changed := p
+			changed.AuditPath = path
+			if VerifyMerkleInclusionProof(changed) == nil {
+				t.Fatal("invalid inclusion path accepted", path)
+			}
+		}
+		for _, index := range []int64{0, 5} {
+			changed := p
+			changed.LedgerIndex = index
+			if VerifyMerkleInclusionProof(changed) == nil {
+				t.Fatal(index)
+			}
+		}
+		p.LeafHash = head.RootHash
+		if VerifyMerkleInclusionProof(p) == nil {
+			t.Fatal("wrong leaf accepted")
+		}
+		p.LedgerEntryHash = "bad"
+		if VerifyMerkleInclusionProof(p) == nil {
+			t.Fatal("invalid entry hash accepted")
+		}
+	}
+	for _, old := range []int{1, 3} {
+		p := MerkleConsistencyProof{TreeHead: head, OldTreeSize: int64(old), OldRootHash: testMerkleRoot(t, entries[:old])}
+		testConsistencyPath(t, entries, old, true, &p.AuditPath)
+		if err := VerifyMerkleConsistencyProof(p); err != nil {
+			t.Fatal(err)
+		}
+		for i := range p.AuditPath {
+			q := p
+			q.AuditPath = p.AuditPath[:i]
+			if VerifyMerkleConsistencyProof(q) == nil {
+				t.Fatal("partial consistency path accepted", old, i)
+			}
+		}
+		q := p
+		q.AuditPath = append(q.AuditPath, head.RootHash)
+		if VerifyMerkleConsistencyProof(q) == nil {
+			t.Fatal("extra node accepted")
+		}
+		p.OldRootHash = head.RootHash
+		if VerifyMerkleConsistencyProof(p) == nil {
+			t.Fatal("wrong previous root accepted")
+		}
+	}
+	for _, tc := range []struct {
+		size int64
+		root string
+		path []string
+	}{
+		{-1, head.RootHash, nil}, {5, head.RootHash, nil}, {1, "bad", nil},
+		{0, head.RootHash, nil}, {0, MerkleEmptyRoot(), entries}, {4, MerkleEmptyRoot(), nil}, {4, head.RootHash, entries},
+	} {
+		if err := VerifyMerkleConsistencyProof(MerkleConsistencyProof{OldTreeSize: tc.size, OldRootHash: tc.root, AuditPath: tc.path, TreeHead: head}); err == nil {
+			t.Fatal(tc)
+		}
+	}
+}

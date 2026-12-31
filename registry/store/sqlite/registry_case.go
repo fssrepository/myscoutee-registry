@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
@@ -114,13 +113,9 @@ func (sqliteStore *Store) AppendRegistryCaseEvent(
 	if err != nil {
 		return store.RegistryCaseEvent{}, store.RegistryCase{}, false, err
 	}
-	if head.AcceptedAt != "" {
-		acceptedAt, parseErr := time.Parse(time.RFC3339, input.AcceptedAt)
-		headAt, headParseErr := time.Parse(time.RFC3339, head.AcceptedAt)
-		if parseErr != nil || headParseErr != nil || acceptedAt.Before(headAt) {
-			return store.RegistryCaseEvent{}, store.RegistryCase{}, false,
-				store.ErrRegistryCaseClockBeforeHead
-		}
+	if err := ensureAcceptedAtNotBeforeHead(input.AcceptedAt, head.AcceptedAt); err != nil {
+		return store.RegistryCaseEvent{}, store.RegistryCase{}, false,
+			store.ErrRegistryCaseClockBeforeHead
 	}
 
 	var current store.RegistryCase
@@ -318,6 +313,10 @@ func (sqliteStore *Store) RegistryCases(
 	ctx context.Context,
 	query store.RegistryCaseQuery,
 ) (store.RegistryCasePage, error) {
+	capacity, err := pageCapacity(query.Limit)
+	if err != nil {
+		return store.RegistryCasePage{}, err
+	}
 	arguments := make([]any, 0, 3)
 	where := " WHERE 1 = 1"
 	if query.Status != "" {
@@ -339,7 +338,7 @@ func (sqliteStore *Store) RegistryCases(
 		return store.RegistryCasePage{}, fmt.Errorf("list registry cases: %w", err)
 	}
 	defer rows.Close()
-	items := make([]store.RegistryCase, 0, query.Limit)
+	items := make([]store.RegistryCase, 0, capacity+1)
 	for rows.Next() {
 		item, scanErr := scanRegistryCase(rows)
 		if scanErr != nil {

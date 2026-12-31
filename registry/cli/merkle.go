@@ -13,7 +13,7 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 )
 
-func runMerkleProof(args []string, stdout io.Writer) error {
+func (commands registryCommands) runMerkleProof(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("merkle-proof", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	ledgerIndex := flags.Int64("ledger-index", 0, "one-based ledger entry index")
@@ -31,7 +31,7 @@ func runMerkleProof(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("merkle-proof requires a positive --ledger-index and non-negative --tree-size")
 	}
-	return withRegistryService(func(ctx context.Context, registry *service.Service) error {
+	return commands(func(ctx context.Context, registry *service.Service) error {
 		proof, err := registry.MerkleInclusionProof(ctx, *ledgerIndex, *treeSize)
 		if err != nil {
 			return err
@@ -40,7 +40,7 @@ func runMerkleProof(args []string, stdout io.Writer) error {
 	})
 }
 
-func runMerkleConsistency(args []string, stdout io.Writer) error {
+func (commands registryCommands) runMerkleConsistency(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("merkle-consistency", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	oldTreeSize := flags.Int64("old-tree-size", -1, "previous witnessed tree size, including 0")
@@ -58,7 +58,7 @@ func runMerkleConsistency(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("merkle-consistency requires non-negative tree sizes")
 	}
-	return withRegistryService(func(ctx context.Context, registry *service.Service) error {
+	return commands(func(ctx context.Context, registry *service.Service) error {
 		proof, err := registry.MerkleConsistencyProof(ctx, *oldTreeSize, *newTreeSize)
 		if err != nil {
 			return err
@@ -112,7 +112,7 @@ func readMerkleJSONArgument(
 	flags.SetOutput(stdout)
 	filePath := flags.String("file", "", "proof JSON path, or - for stdin")
 	flags.Usage = func() {
-		fmt.Fprintf(stdout, "Usage: /registry %s --file PATH|-\\n", command)
+		fmt.Fprintf(stdout, "Usage: /registry %s --file PATH|-\n", command)
 		flags.PrintDefaults()
 	}
 	help, err := parseCLIFlags(flags, args)
@@ -136,13 +136,19 @@ func readMerkleJSONArgument(
 		defer file.Close()
 		reader = file
 	}
-	decoder := json.NewDecoder(io.LimitReader(reader, 1024*1024))
+	// Read one byte past the limit so a truncated JSON stream cannot look complete.
+	const maxProofBytes = 1 << 20
+	input := &io.LimitedReader{R: reader, N: maxProofBytes + 1}
+	decoder := json.NewDecoder(input)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(destination); err != nil {
 		return false, fmt.Errorf("decode proof JSON: %w", err)
 	}
-	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+	_, err = decoder.Token()
+	if input.N == 0 {
+		return false, errors.New("proof file exceeds 1 MiB")
+	}
+	if !errors.Is(err, io.EOF) {
 		return false, errors.New("proof file must contain exactly one JSON object")
 	}
 	return false, nil

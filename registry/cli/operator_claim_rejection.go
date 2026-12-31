@@ -10,7 +10,7 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 )
 
-func runRejectOperatorClaim(args []string, stdout io.Writer) error {
+func (run reviewCommands) runRejectOperatorClaim(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("reject-operator-claim", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	deploymentID := flags.String(
@@ -85,9 +85,9 @@ func runRejectOperatorClaim(args []string, stdout io.Writer) error {
 			"reject-operator-claim requires every documented argument",
 		)
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		result, err := registryService.RejectOperatorClaim(
 			ctx,

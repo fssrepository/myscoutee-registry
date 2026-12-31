@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -64,6 +65,15 @@ type RegistryIdentity struct {
 	RegistryKeyID   string
 	PublicKeyDER    []byte
 	CreatedAt       string
+}
+
+// Matches compares the immutable binding. A second first-run attempt can
+// observe a different creation time even when it uses the same signing key.
+func (id RegistryIdentity) Matches(other RegistryIdentity) bool {
+	return id.ProtocolVersion == other.ProtocolVersion &&
+		id.RegistryScope == other.RegistryScope &&
+		id.RegistryKeyID == other.RegistryKeyID &&
+		bytes.Equal(id.PublicKeyDER, other.PublicKeyDER)
 }
 
 type Deployment struct {

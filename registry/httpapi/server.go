@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/fssrepository/myscoutee-registry/registry/buildinfo"
+	"github.com/fssrepository/myscoutee-registry/registry/internal/strictjson"
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 )
@@ -839,92 +840,12 @@ func (api *API) decodeJSON(
 	if !utf8.Valid(contents) {
 		return errInvalidUTF8
 	}
-	if err := validateUniqueJSON(contents); err != nil {
+	if err := strictjson.Validate(contents); err != nil {
 		return err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(contents))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(destination); err != nil {
-		return err
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return errMultipleJSONValues
-		}
-		return err
-	}
-	return nil
-}
-
-func validateUniqueJSON(contents []byte) error {
-	decoder := json.NewDecoder(bytes.NewReader(contents))
-	decoder.UseNumber()
-	if err := validateJSONValue(decoder); err != nil {
-		return err
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return errMultipleJSONValues
-		}
-		return err
-	}
-	return nil
-}
-
-func validateJSONValue(decoder *json.Decoder) error {
-	token, err := decoder.Token()
-	if err != nil {
-		return err
-	}
-	delimiter, isDelimiter := token.(json.Delim)
-	if !isDelimiter {
-		return nil
-	}
-	switch delimiter {
-	case '{':
-		seen := make(map[string]struct{})
-		for decoder.More() {
-			keyToken, err := decoder.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := keyToken.(string)
-			if !ok {
-				return errors.New("JSON object key is not a string")
-			}
-			if _, duplicate := seen[key]; duplicate {
-				return fmt.Errorf("duplicate JSON key %q", key)
-			}
-			seen[key] = struct{}{}
-			if err := validateJSONValue(decoder); err != nil {
-				return err
-			}
-		}
-		closing, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		if closing != json.Delim('}') {
-			return errors.New("invalid JSON object")
-		}
-	case '[':
-		for decoder.More() {
-			if err := validateJSONValue(decoder); err != nil {
-				return err
-			}
-		}
-		closing, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		if closing != json.Delim(']') {
-			return errors.New("invalid JSON array")
-		}
-	default:
-		return errors.New("unexpected JSON delimiter")
-	}
-	return nil
+	return decoder.Decode(destination)
 }
 
 func (api *API) writeDecodeError(response http.ResponseWriter, err error) {
@@ -996,9 +917,8 @@ func requestErrorStatus(code string) int {
 		"registry_clock_before_ledger_head",
 		"registry_clock_before_announcement_head",
 		"registry_clock_before_identity",
-		"registry_integrity_unavailable":
-		return http.StatusServiceUnavailable
-	case "global_identity_unavailable":
+		"registry_integrity_unavailable",
+		"global_identity_unavailable":
 		return http.StatusServiceUnavailable
 	default:
 		return http.StatusBadRequest
@@ -1031,6 +951,5 @@ func writeError(response http.ResponseWriter, status int, code, message string) 
 
 var (
 	errUnsupportedMediaType = errors.New("unsupported media type")
-	errMultipleJSONValues   = errors.New("multiple JSON values")
 	errInvalidUTF8          = errors.New("JSON body is not valid UTF-8")
 )

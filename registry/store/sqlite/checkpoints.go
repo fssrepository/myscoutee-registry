@@ -72,7 +72,7 @@ func (sqliteStore *Store) FinalizeCompletedCheckpoints(
 	created := make([]store.CheckpointRecord, 0)
 	for checkpointDay := nextDate; !checkpointDay.After(targetDate); checkpointDay = checkpointDay.AddDate(0, 0, 1) {
 		endExclusive := checkpointDay.AddDate(0, 0, 1).Format(time.RFC3339)
-		head, err := ledgerHeadBeforeTx(ctx, tx, endExclusive)
+		head, err := ledgerHeadBefore(ctx, tx, endExclusive, "read")
 		if err != nil {
 			return nil, err
 		}
@@ -149,25 +149,25 @@ func (sqliteStore *Store) Checkpoint(ctx context.Context, checkpointDate string)
 	return scanCheckpoint(row)
 }
 
-func ledgerHeadBeforeTx(ctx context.Context, tx *sql.Tx, endExclusive string) (store.LedgerHead, error) {
+func ledgerHeadBefore(ctx context.Context, source queryRower, endExclusive, operation string) (store.LedgerHead, error) {
 	var head store.LedgerHead
-	if err := tx.QueryRowContext(ctx, `
+	if err := source.QueryRowContext(ctx, `
 		SELECT COUNT(*), COALESCE(MAX(ledger_index), 0)
 		FROM ledger_entries
 		WHERE accepted_at < ?`,
 		endExclusive,
 	).Scan(&head.EntryCount, &head.LedgerIndex); err != nil {
-		return store.LedgerHead{}, fmt.Errorf("read checkpoint ledger extent: %w", err)
+		return store.LedgerHead{}, fmt.Errorf("%s checkpoint ledger extent: %w", operation, err)
 	}
 	head.EntryHash = protocol.ZeroHash
 	if head.LedgerIndex > 0 {
-		if err := tx.QueryRowContext(ctx, `
+		if err := source.QueryRowContext(ctx, `
 			SELECT entry_hash
 			FROM ledger_entries
 			WHERE ledger_index = ?`,
 			head.LedgerIndex,
 		).Scan(&head.EntryHash); err != nil {
-			return store.LedgerHead{}, fmt.Errorf("read checkpoint ledger head hash: %w", err)
+			return store.LedgerHead{}, fmt.Errorf("%s checkpoint ledger head hash: %w", operation, err)
 		}
 	}
 	return head, nil
@@ -201,6 +201,9 @@ func (sqliteStore *Store) VerifyCheckpoints(
 	registryKeyID string,
 	registryScope string,
 ) error {
+	if len(publicKey) != ed25519.PublicKeySize {
+		return inconsistentMessage("checkpoint verification has an invalid registry public key")
+	}
 	rows, err := sqliteStore.db.QueryContext(ctx, `
 		SELECT
 			registry_scope,
@@ -218,21 +221,17 @@ func (sqliteStore *Store) VerifyCheckpoints(
 	if err != nil {
 		return fmt.Errorf("read checkpoint chain: %w", err)
 	}
+	defer rows.Close()
 	records := make([]store.CheckpointRecord, 0)
 	for rows.Next() {
 		record, scanErr := scanCheckpoint(rows)
 		if scanErr != nil {
-			rows.Close()
 			return scanErr
 		}
 		records = append(records, record)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return fmt.Errorf("iterate checkpoint chain: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close checkpoint-chain rows: %w", err)
 	}
 
 	previousHash := protocol.ZeroHash
@@ -262,7 +261,7 @@ func (sqliteStore *Store) VerifyCheckpoints(
 		if !ed25519.Verify(publicKey, protocol.CheckpointMessage(checkpoint), record.Signature) {
 			return fmt.Errorf("checkpoint %s signature verification failed", checkpoint.CheckpointDate)
 		}
-		expectedHead, err := sqliteStore.ledgerHeadBefore(ctx, checkpointDate.AddDate(0, 0, 1).Format(time.RFC3339))
+		expectedHead, err := ledgerHeadBefore(ctx, sqliteStore.db, checkpointDate.AddDate(0, 0, 1).Format(time.RFC3339), "verify")
 		if err != nil {
 			return err
 		}
@@ -275,30 +274,6 @@ func (sqliteStore *Store) VerifyCheckpoints(
 		previousDate = checkpointDate
 	}
 	return nil
-}
-
-func (sqliteStore *Store) ledgerHeadBefore(ctx context.Context, endExclusive string) (store.LedgerHead, error) {
-	var head store.LedgerHead
-	if err := sqliteStore.db.QueryRowContext(ctx, `
-		SELECT COUNT(*), COALESCE(MAX(ledger_index), 0)
-		FROM ledger_entries
-		WHERE accepted_at < ?`,
-		endExclusive,
-	).Scan(&head.EntryCount, &head.LedgerIndex); err != nil {
-		return store.LedgerHead{}, fmt.Errorf("verify checkpoint ledger extent: %w", err)
-	}
-	head.EntryHash = protocol.ZeroHash
-	if head.LedgerIndex > 0 {
-		if err := sqliteStore.db.QueryRowContext(ctx, `
-			SELECT entry_hash
-			FROM ledger_entries
-			WHERE ledger_index = ?`,
-			head.LedgerIndex,
-		).Scan(&head.EntryHash); err != nil {
-			return store.LedgerHead{}, fmt.Errorf("verify checkpoint ledger head hash: %w", err)
-		}
-	}
-	return head, nil
 }
 
 func dayStart(value time.Time) time.Time {

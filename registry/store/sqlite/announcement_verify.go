@@ -88,72 +88,8 @@ func (sqliteStore *Store) VerifyAnnouncements(
 			)
 		}
 
-		contentHash := protocol.Digest(protocol.AnnouncementContentMessage(
-			entry.TitleKey,
-			entry.BodyKey,
-			entry.Localizations,
-		))
-		linksHash := protocol.Digest(
-			protocol.AnnouncementLinksMessage(entry.Links),
-		)
-		updateManifestHash := protocol.AnnouncementZeroHash
-		updateChannel := ""
-		if entry.UpdateManifest != nil {
-			updateManifestHash = protocol.Digest(
-				protocol.UpdateManifestMessage(*entry.UpdateManifest),
-			)
-			updateChannel = entry.UpdateManifest.Channel
-		}
-		if entry.ContentHash != contentHash ||
-			entry.LinksHash != linksHash ||
-			entry.UpdateManifestHash != updateManifestHash ||
-			persisted.updateChannel != updateChannel {
-			return inconsistentMessage(
-				"announcement %s nested content hash verification failed",
-				entry.AnnouncementID,
-			)
-		}
-		expectedDraftHash := protocol.Digest(protocol.AnnouncementDraftMessage(
-			entry.PublicationID,
-			entry.Kind,
-			entry.Severity,
-			entry.PublishedAt,
-			entry.ExpiresAt,
-			entry.ContentHash,
-			entry.LinksHash,
-			entry.UpdateManifestHash,
-		))
-		if persisted.draftHash != expectedDraftHash {
-			return inconsistentMessage(
-				"announcement %s publication hash verification failed",
-				entry.AnnouncementID,
-			)
-		}
-		expectedHash := protocol.Digest(protocol.AnnouncementEntryMessage(entry))
-		if entry.AnnouncementHash != expectedHash {
-			return inconsistentMessage(
-				"announcement %s chain hash verification failed",
-				entry.AnnouncementID,
-			)
-		}
-		if !ed25519.Verify(
-			registryPublicKey,
-			protocol.AnnouncementReceiptMessage(entry),
-			persisted.signature,
-		) {
-			return inconsistentMessage(
-				"announcement %s registry signature verification failed",
-				entry.AnnouncementID,
-			)
-		}
-		if !knownAnnouncementKind(entry.Kind) ||
-			!knownAnnouncementSeverity(entry.Severity) ||
-			(entry.Kind == protocol.AnnouncementKindUpdate) !=
-				(entry.UpdateManifest != nil) {
-			return inconsistentMessage(
-				"announcement %s has invalid kind-specific content",
-				entry.AnnouncementID,
-			)
+		if err := persisted.verifyProof(registryPublicKey); err != nil {
+			return err
 		}
 		previousHash = entry.AnnouncementHash
 		previousAcceptedAt = acceptedAt
@@ -187,4 +123,76 @@ func knownAnnouncementSeverity(value string) bool {
 	default:
 		return false
 	}
+}
+
+func (persisted persistedAnnouncement) verifyProof(registryPublicKey ed25519.PublicKey) error {
+	entry := persisted.entry
+	contentHash := protocol.Digest(protocol.AnnouncementContentMessage(
+		entry.TitleKey,
+		entry.BodyKey,
+		entry.Localizations,
+	))
+	linksHash := protocol.Digest(
+		protocol.AnnouncementLinksMessage(entry.Links),
+	)
+	updateManifestHash := protocol.AnnouncementZeroHash
+	updateChannel := ""
+	if entry.UpdateManifest != nil {
+		updateManifestHash = protocol.Digest(
+			protocol.UpdateManifestMessage(*entry.UpdateManifest),
+		)
+		updateChannel = entry.UpdateManifest.Channel
+	}
+	if entry.ContentHash != contentHash ||
+		entry.LinksHash != linksHash ||
+		entry.UpdateManifestHash != updateManifestHash ||
+		persisted.updateChannel != updateChannel {
+		return inconsistentMessage(
+			"announcement %s nested content hash verification failed",
+			entry.AnnouncementID,
+		)
+	}
+	expectedDraftHash := protocol.Digest(protocol.AnnouncementDraftMessage(
+		entry.PublicationID,
+		entry.Kind,
+		entry.Severity,
+		entry.PublishedAt,
+		entry.ExpiresAt,
+		entry.ContentHash,
+		entry.LinksHash,
+		entry.UpdateManifestHash,
+	))
+	if persisted.draftHash != expectedDraftHash {
+		return inconsistentMessage(
+			"announcement %s publication hash verification failed",
+			entry.AnnouncementID,
+		)
+	}
+	expectedHash := protocol.Digest(protocol.AnnouncementEntryMessage(entry))
+	if entry.AnnouncementHash != expectedHash {
+		return inconsistentMessage(
+			"announcement %s chain hash verification failed",
+			entry.AnnouncementID,
+		)
+	}
+	if !ed25519.Verify(
+		registryPublicKey,
+		protocol.AnnouncementReceiptMessage(entry),
+		persisted.signature,
+	) {
+		return inconsistentMessage(
+			"announcement %s registry signature verification failed",
+			entry.AnnouncementID,
+		)
+	}
+	if !knownAnnouncementKind(entry.Kind) ||
+		!knownAnnouncementSeverity(entry.Severity) ||
+		(entry.Kind == protocol.AnnouncementKindUpdate) !=
+			(entry.UpdateManifest != nil) {
+		return inconsistentMessage(
+			"announcement %s has invalid kind-specific content",
+			entry.AnnouncementID,
+		)
+	}
+	return nil
 }

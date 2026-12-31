@@ -141,25 +141,7 @@ func (sqliteStore *Store) AppendOperatorAction(
 	if err := deriveOperatorActionTx(ctx, tx, input, &event); err != nil {
 		return store.OperatorAuditEvent{}, false, err
 	}
-	event.AuditHash = protocol.Digest(protocol.OperatorAuditMessage(
-		event.AuditIndex,
-		event.ActionID,
-		event.DeploymentID,
-		event.SubjectDeploymentID,
-		event.RelatedDeploymentID,
-		event.Action,
-		event.PayloadHash,
-		event.AcceptedAt,
-		event.ClaimState,
-		event.GroupID,
-		event.LinkID,
-		event.TokenID,
-		event.ClientTokenHash,
-		event.SourceClaimActionID,
-		event.SourcePrivateRecordHash,
-		event.TokenExpiresAt,
-		event.PreviousAuditHash,
-	))
+	event.AuditHash = operatorAuditHash(event)
 	event.ReceiptSignature, err = signReceipt(event)
 	if err != nil {
 		return store.OperatorAuditEvent{}, false, fmt.Errorf("sign operator action receipt: %w", err)
@@ -289,18 +271,22 @@ func deriveOperatorActionTx(
 		if err != nil {
 			return err
 		}
-		if !issuerActive || !issuerMembership.Claimed {
+		// Timestamps have second precision. A replacement submitted in the
+		// issue second still follows the token in the operator audit log.
+		if !issuerActive || !issuerMembership.Claimed || issuerMembership.AuditIndex >= token.AuditIndex {
 			return store.ErrOperatorClaimRequired
 		}
 		if issuerMembership.GroupID != token.GroupID {
 			return store.ErrOperatorActionConflict
 		}
+		// Audit times are nondecreasing. The current source must already
+		// have been approved at issue, the earlier of the two boundaries.
 		source, err := approvedOperatorClaimSubmissionTx(
 			ctx,
 			tx,
 			token.DeploymentID,
 			token.GroupID,
-			input.AcceptedAt,
+			token.IssuedAt,
 		)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -376,6 +362,7 @@ func deriveOperatorActionTx(
 }
 
 type operatorToken struct {
+	IssuedAt        string
 	DeploymentID    string
 	GroupID         string
 	TokenID         string
@@ -398,6 +385,7 @@ func activeClientTokenTx(
 			a.token_id,
 			a.client_token_hash,
 			a.token_expires_at,
+			a.accepted_at,
 			a.audit_index
 		FROM operator_audit_events a
 		WHERE a.action_type = 'issue-client-token'`
@@ -417,6 +405,7 @@ func activeClientTokenTx(
 		&token.TokenID,
 		&token.ClientTokenHash,
 		&token.TokenExpiresAt,
+		&token.IssuedAt,
 		&token.AuditIndex,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -845,9 +834,7 @@ func writeOperatorClaimStateTx(
 			},
 		)
 	case protocol.OperatorActionRedeemClientToken:
-		if event.ClaimState != protocol.OperatorClaimStatePendingReview ||
-			event.OperatorName == "" ||
-			event.LinkID != "" {
+		if !redemptionCreatesClaim(event) {
 			return nil
 		}
 		source, err := approvedOperatorClaimSubmissionTx(
@@ -1192,4 +1179,26 @@ func scanOperatorAuditEvent(row rowScanner) (store.OperatorAuditEvent, error) {
 		return store.OperatorAuditEvent{}, fmt.Errorf("read operator audit event: %w", err)
 	}
 	return event, nil
+}
+
+func operatorAuditHash(event store.OperatorAuditEvent) string {
+	return protocol.Digest(protocol.OperatorAuditMessage(
+		event.AuditIndex,
+		event.ActionID,
+		event.DeploymentID,
+		event.SubjectDeploymentID,
+		event.RelatedDeploymentID,
+		event.Action,
+		event.PayloadHash,
+		event.AcceptedAt,
+		event.ClaimState,
+		event.GroupID,
+		event.LinkID,
+		event.TokenID,
+		event.ClientTokenHash,
+		event.SourceClaimActionID,
+		event.SourcePrivateRecordHash,
+		event.TokenExpiresAt,
+		event.PreviousAuditHash,
+	))
 }

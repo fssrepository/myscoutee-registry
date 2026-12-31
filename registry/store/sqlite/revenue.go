@@ -372,11 +372,8 @@ func ensureRevenueAggregateCapacity(
 			}
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
+			// Next has already closed the exhausted rows. Err includes close errors.
 			return fmt.Errorf("iterate active revenue aggregate rows: %w", err)
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("close active revenue aggregate rows: %w", err)
 		}
 		incomingValues := [6]int64{
 			incoming.CapturedMinor,

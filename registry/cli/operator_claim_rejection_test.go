@@ -11,7 +11,7 @@ import (
 
 func TestRejectOperatorClaimCLIHelpIsLocalAndPrivacyBounded(t *testing.T) {
 	var output bytes.Buffer
-	if err := runRejectOperatorClaim(
+	if err := reviewCommands(localReviews).runRejectOperatorClaim(
 		[]string{"--help"},
 		&output,
 	); err != nil {
@@ -35,7 +35,7 @@ func TestRejectOperatorClaimCLIHelpIsLocalAndPrivacyBounded(t *testing.T) {
 func TestRejectOperatorClaimCLIIsSignedIdempotentAndShareIneligible(
 	t *testing.T,
 ) {
-	deploymentID, claim := seedStructuredCLIClaim(t)
+	reviews, deploymentID, claim := seedStructuredCLIClaim(t)
 	args := []string{
 		"--deployment-id", deploymentID,
 		"--claim-action-id", claim.Receipt.ActionID,
@@ -48,7 +48,7 @@ func TestRejectOperatorClaimCLIIsSignedIdempotentAndShareIneligible(
 	}
 
 	var output bytes.Buffer
-	if err := runRejectOperatorClaim(args, &output); err != nil {
+	if err := reviews.runRejectOperatorClaim(args, &output); err != nil {
 		t.Fatalf("reject operator claim: %v", err)
 	}
 	var rejected protocol.OperatorClaimReviewResult
@@ -70,7 +70,7 @@ func TestRejectOperatorClaimCLIIsSignedIdempotentAndShareIneligible(
 	}
 
 	output.Reset()
-	if err := runRejectOperatorClaim(args, &output); err != nil {
+	if err := reviews.runRejectOperatorClaim(args, &output); err != nil {
 		t.Fatalf("repeat idempotent rejection: %v", err)
 	}
 	var duplicate protocol.OperatorClaimReviewResult
@@ -85,7 +85,7 @@ func TestRejectOperatorClaimCLIIsSignedIdempotentAndShareIneligible(
 	}
 
 	var detailOutput bytes.Buffer
-	if err := runShowOperatorClaim(
+	if err := reviews.runShowOperatorClaim(
 		[]string{"--deployment-id", deploymentID},
 		&detailOutput,
 	); err != nil {
@@ -104,7 +104,7 @@ func TestRejectOperatorClaimCLIIsSignedIdempotentAndShareIneligible(
 	}
 
 	var leaderboardOutput bytes.Buffer
-	if err := runLeaderboard(
+	if err := reviews.runLeaderboard(
 		[]string{"--view", "claimed", "--limit", "10"},
 		&leaderboardOutput,
 	); err != nil {
@@ -134,7 +134,7 @@ func TestRejectOperatorClaimCLIIsSignedIdempotentAndShareIneligible(
 			conflictArgs[index] = "authority-not-verified"
 		}
 	}
-	if err := runRejectOperatorClaim(conflictArgs, &output); err == nil ||
+	if err := reviews.runRejectOperatorClaim(conflictArgs, &output); err == nil ||
 		!strings.Contains(err.Error(), "idempotency_key") {
 		t.Fatalf(
 			"changed rejection reused an idempotency key: %v",

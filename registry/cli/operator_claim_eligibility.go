@@ -100,7 +100,7 @@ func writeOperatorClaimEligibilityUsage(
 	)
 }
 
-func runSuspendOperatorClaim(args []string, stdout io.Writer) error {
+func (commands registryCommands) runSuspendOperatorClaim(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("suspend-operator-claim", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	values := addOperatorClaimEligibilityFlags(flags, true)
@@ -122,7 +122,7 @@ func runSuspendOperatorClaim(args []string, stdout io.Writer) error {
 			"suspend-operator-claim requires every documented argument",
 		)
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -146,7 +146,7 @@ func runSuspendOperatorClaim(args []string, stdout io.Writer) error {
 	})
 }
 
-func runReinstateOperatorClaim(args []string, stdout io.Writer) error {
+func (commands registryCommands) runReinstateOperatorClaim(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("reinstate-operator-claim", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	values := addOperatorClaimEligibilityFlags(flags, false)
@@ -168,7 +168,7 @@ func runReinstateOperatorClaim(args []string, stdout io.Writer) error {
 			"reinstate-operator-claim requires every documented argument",
 		)
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -26,198 +25,205 @@ type Options struct {
 }
 
 type Runtime struct {
-	Store      *sqlite.Store
-	Service    *service.Service
-	SigningKey *identity.SigningKey
+	Store              RuntimeStore
+	Service            *service.Service
+	SigningKey         *identity.SigningKey
 	GlobalIdentityKeys *globalidentity.KeyRing
 }
 
+type startupMode int
+
+const (
+	firstOrRestart startupMode = iota
+	existing
+	provision
+)
+
 func Bootstrap(ctx context.Context, cfg config.Config, options Options) (*Runtime, error) {
-	return bootstrap(ctx, cfg, options, false)
+	return bootstrap(ctx, cfg, options, firstOrRestart, openStore)
 }
 
 // BootstrapExisting is the only bootstrap path used by operational CLI
 // commands. It refuses to create a database, directory, signing key, or
 // registry identity when a path is missing or points at pristine state.
-func BootstrapExisting(
-	ctx context.Context,
-	cfg config.Config,
-	options Options,
-) (*Runtime, error) {
-	absoluteKeyPath, err := filepath.Abs(cfg.SigningKeyPath)
-	if err != nil {
-		return nil, fmt.Errorf("resolve registry signing key path: %w", err)
-	}
-	keyInfo, err := os.Lstat(absoluteKeyPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf(
-				"registry signing key does not exist: %s",
-				absoluteKeyPath,
-			)
-		}
-		return nil, fmt.Errorf("inspect registry signing key: %w", err)
-	}
-	if keyInfo.Mode()&os.ModeSymlink != 0 || !keyInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf(
-			"registry signing key must be an existing regular non-symlink file: %s",
-			absoluteKeyPath,
-		)
-	}
-	if !protocol.IsRegistryScope(cfg.RegistryScope) {
-		return nil, fmt.Errorf(
-			"REGISTRY_SCOPE is required and must contain a valid explicit registry scope",
-		)
-	}
-	signingKey, generated, err := identity.LoadOrGenerate(absoluteKeyPath, false)
-	if err != nil {
-		return nil, fmt.Errorf("load existing registry signing key: %w", err)
-	}
-	if generated {
-		return nil, fmt.Errorf("operational registry bootstrap must not generate a signing key")
-	}
-	persistedIdentity, err := sqlite.InspectExistingRegistryIdentity(cfg.DatabasePath)
-	if err != nil {
-		return nil, err
-	}
-	if persistedIdentity.ProtocolVersion != protocol.Version ||
-		persistedIdentity.RegistryScope != cfg.RegistryScope ||
-		persistedIdentity.RegistryKeyID != signingKey.KeyID() ||
-		!bytes.Equal(persistedIdentity.PublicKeyDER, signingKey.PublicKeyDER()) {
-		return nil, fmt.Errorf(
-			"%w: configured database, scope, and signing key identity do not match",
-			store.ErrInconsistentState,
-		)
-	}
-	cfg.GenerateSigningKey = false
-	cfg.GenerateGlobalIdentityVOPRFKey = false
-	return bootstrap(ctx, cfg, options, true)
+func BootstrapExisting(ctx context.Context, cfg config.Config, options Options) (*Runtime, error) {
+	return bootstrap(ctx, cfg, options, existing, openStore)
 }
 
-func bootstrap(
-	ctx context.Context,
-	cfg config.Config,
-	options Options,
-	requireExisting bool,
-) (*Runtime, error) {
-	registryScope := cfg.RegistryScope
-	if !protocol.IsRegistryScope(registryScope) {
-		return nil, fmt.Errorf("REGISTRY_SCOPE is required and must contain a valid explicit registry scope")
+func InitializeProvisioned(ctx context.Context, cfg config.Config, options Options) (string, error) {
+	return initializeProvisioned(ctx, cfg, options, openStore)
+}
+
+func initializeProvisioned(ctx context.Context, cfg config.Config, options Options, open storeOpener) (string, error) {
+	if cfg.GenerateSigningKey {
+		return "", errors.New("one-shot provisioned-key initialization requires REGISTRY_GENERATE_SIGNING_KEY=false")
 	}
-	var registryStore *sqlite.Store
-	var err error
-	if requireExisting {
-		registryStore, err = sqlite.OpenExisting(cfg.DatabasePath)
-	} else {
-		registryStore, err = sqlite.Open(cfg.DatabasePath)
+	runtime, err := bootstrap(ctx, cfg, options, provision, open)
+	if err != nil {
+		return "", err
 	}
+	if err := runtime.Close(); err != nil {
+		return "", fmt.Errorf("close provisioned registry: %w", err)
+	}
+	return runtime.SigningKey.KeyID(), nil
+}
+
+func binding(scope string, key *identity.SigningKey) store.RegistryIdentity {
+	return store.RegistryIdentity{ProtocolVersion: protocol.Version, RegistryScope: scope,
+		RegistryKeyID: key.KeyID(), PublicKeyDER: key.PublicKeyDER()}
+}
+
+type identityStore interface {
+	RegistryIdentity(context.Context) (*store.RegistryIdentity, error)
+	PersistentStateIsPristine(context.Context) (bool, error)
+	EnsureRegistryIdentity(context.Context, store.RegistryIdentity) error
+}
+
+type keyLoader func(string, bool) (*identity.SigningKey, bool, error)
+
+func bindIdentity(ctx context.Context, db identityStore, cfg config.Config, now func() time.Time,
+	requireExisting, provisioned bool, load keyLoader,
+) (*identity.SigningKey, bool, error) {
+	persisted, err := db.RegistryIdentity(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if persisted == nil {
+		pristine, err := db.PersistentStateIsPristine(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		if !pristine {
+			return nil, false, fmt.Errorf("%w: durable records exist without a registry identity", store.ErrInconsistentState)
+		}
+		if requireExisting {
+			return nil, false, errors.New("registry database has no initialized identity; run the explicit initialize command")
+		}
+	}
+	// Only a pristine first start may create a signing key. An existing key
+	// requires explicit provisioning if the database has been lost.
+	key, generated, err := load(cfg.SigningKeyPath, cfg.GenerateSigningKey && persisted == nil && !provisioned)
+	if err != nil {
+		return nil, false, err
+	}
+	if provisioned && generated {
+		return nil, false, errors.New("provisioned-key initialization must never generate a signing key")
+	}
+	if persisted == nil && !generated && !provisioned {
+		return nil, false, errors.New("an existing registry signing key cannot initialize a pristine database during ordinary server startup; restore the database or run the explicit one-shot initialize command")
+	}
+	expected := binding(cfg.RegistryScope, key)
+	expected.CreatedAt = now().UTC().Truncate(time.Second).Format(time.RFC3339)
+	if err := db.EnsureRegistryIdentity(ctx, expected); err != nil {
+		return nil, false, err
+	}
+	return key, generated, nil
+}
+
+type storeOpener func(string, *store.RegistryIdentity) (RuntimeStore, error)
+
+func openStore(path string, expected *store.RegistryIdentity) (RuntimeStore, error) {
+	if expected != nil {
+		return sqlite.OpenMatching(path, *expected)
+	}
+	return sqlite.Open(path)
+}
+
+func bootstrap(ctx context.Context, cfg config.Config, options Options, mode startupMode, open storeOpener) (*Runtime, error) {
+	if !protocol.IsRegistryScope(cfg.RegistryScope) {
+		return nil, errors.New("REGISTRY_SCOPE is required and must contain a valid explicit registry scope")
+	}
+	var expected *store.RegistryIdentity
+	if mode == existing {
+		key, loadErr := identity.Load(cfg.SigningKeyPath)
+		if errors.Is(loadErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("registry signing key does not exist: %s", cfg.SigningKeyPath)
+		}
+		if loadErr != nil {
+			return nil, fmt.Errorf("load existing registry signing key: %w", loadErr)
+		}
+		id := binding(cfg.RegistryScope, key)
+		expected = &id
+		cfg.GenerateSigningKey = false
+	}
+	db, err := open(cfg.DatabasePath, expected)
 	if err != nil {
 		return nil, err
 	}
-	closeOnError := func(cause error) (*Runtime, error) {
-		if closeErr := registryStore.Close(); closeErr != nil {
-			return nil, fmt.Errorf("%w (also close registry database: %v)", cause, closeErr)
+	return configure(ctx, db, cfg, options, mode, identity.LoadOrGenerate, globalidentity.LoadOrGenerate)
+}
+
+// RuntimeStore supports registry startup, request handling and the optional demo seed.
+type RuntimeStore interface {
+	DemoStore
+	store.Store
+	PersistentStateIsPristine(context.Context) (bool, error)
+	EnsureGlobalIdentityVOPRFKeys(context.Context, []store.GlobalIdentityVOPRFKey) error
+}
+
+// DemoStore supplies the durable seed marker and its verification reads.
+type DemoStore interface {
+	LedgerHead(context.Context) (store.LedgerHead, error)
+	BeginDemoSeed(context.Context, string, string, string, string) (bool, error)
+	CompleteDemoSeed(context.Context, string, string, string, string, sqlite.DemoSeedExpectedState) error
+	HasQualifiedMAU(context.Context, string, string) (bool, error)
+}
+
+type ringLoader func(string, bool, func() time.Time) (*globalidentity.KeyRing, bool, error)
+
+func configure(ctx context.Context, registryStore RuntimeStore, cfg config.Config, options Options,
+	mode startupMode, load keyLoader, loadRing ringLoader,
+) (_ *Runtime, err error) {
+	defer func() {
+		if err != nil {
+			if closeErr := registryStore.Close(); closeErr != nil {
+				err = fmt.Errorf("%w (also close registry database: %w)", err, closeErr)
+			}
 		}
-		return nil, cause
-	}
-
-	persistedIdentity, err := registryStore.RegistryIdentity(ctx)
-	if err != nil {
-		return closeOnError(err)
-	}
-	pristine, err := registryStore.PersistentStateIsPristine(ctx)
-	if err != nil {
-		return closeOnError(err)
-	}
-	if persistedIdentity == nil && !pristine {
-		return closeOnError(fmt.Errorf(
-			"%w: durable records exist without a registry identity",
-			store.ErrInconsistentState,
-		))
-	}
-	if requireExisting && persistedIdentity == nil {
-		return closeOnError(fmt.Errorf(
-			"registry database has no initialized identity; run the explicit initialize command",
-		))
-	}
-
-	// Generation is deliberately restricted to a truly pristine database. A
-	// lost key must stop an established registry instead of silently creating
-	// a new identity that cannot verify its existing receipts.
-	signingKey, generated, err := identity.LoadOrGenerate(
-		cfg.SigningKeyPath,
-		cfg.GenerateSigningKey && pristine,
-	)
-	if err != nil {
-		return closeOnError(err)
-	}
-	if persistedIdentity == nil && pristine && !generated {
-		return closeOnError(fmt.Errorf(
-			"an existing registry signing key cannot initialize a pristine database during ordinary server startup; restore the database or run the explicit one-shot initialize command",
-		))
-	}
-
+	}()
 	now := options.Now
 	if now == nil {
 		now = time.Now
 	}
-	expectedIdentity := store.RegistryIdentity{
-		ProtocolVersion: protocol.Version,
-		RegistryScope:   registryScope,
-		RegistryKeyID:   signingKey.KeyID(),
-		PublicKeyDER:    signingKey.PublicKeyDER(),
-		CreatedAt:       now().UTC().Truncate(time.Second).Format(time.RFC3339),
-	}
-	if err := registryStore.EnsureRegistryIdentity(ctx, expectedIdentity); err != nil {
-		return closeOnError(err)
+	signingKey, generated, err := bindIdentity(ctx, registryStore, cfg, now, mode == existing, mode == provision, load)
+	if err != nil {
+		return nil, err
 	}
 
+	var globalIdentityKeys *globalidentity.KeyRing
+	var globalIdentityKeyGenerated bool
 	globalIdentityKeyPath := cfg.GlobalIdentityVOPRFKeyRingPath
-	implicitGlobalIdentityKeyConfiguration := globalIdentityKeyPath == ""
-	if globalIdentityKeyPath == "" {
-		globalIdentityKeyPath = filepath.Join(
-			filepath.Dir(cfg.DatabasePath),
-			"registry-global-identity-voprf-keyring.json",
-		)
-	}
-	globalIdentityKeys, globalIdentityKeyGenerated, err :=
-		globalidentity.LoadOrGenerate(
-			globalIdentityKeyPath,
-			(cfg.GenerateGlobalIdentityVOPRFKey ||
-				implicitGlobalIdentityKeyConfiguration) &&
-				!requireExisting,
-			now,
-		)
-	if err != nil {
-		return closeOnError(err)
-	}
-	keyMetadata := make([]store.GlobalIdentityVOPRFKey, 0)
-	for _, key := range globalIdentityKeys.PublicKeys() {
-		keyMetadata = append(keyMetadata, store.GlobalIdentityVOPRFKey{
-			KeyVersion:  key.Version,
-			Suite:       key.Suite,
-			PublicKey:   key.PublicKey,
-			ActivatedAt: key.ActivatedAt,
-		})
-	}
-	if err := registryStore.EnsureGlobalIdentityVOPRFKeys(
-		ctx,
-		keyMetadata,
-	); err != nil {
-		return closeOnError(err)
+	if mode != provision {
+		implicit := globalIdentityKeyPath == ""
+		if implicit {
+			globalIdentityKeyPath = filepath.Join(filepath.Dir(cfg.DatabasePath), "registry-global-identity-voprf-keyring.json")
+		}
+		globalIdentityKeys, globalIdentityKeyGenerated, err = loadRing(globalIdentityKeyPath,
+			mode != existing && (implicit || cfg.GenerateGlobalIdentityVOPRFKey), now)
+		if err != nil {
+			return nil, err
+		}
+		keys := globalIdentityKeys.PublicKeys()
+		metadata := make([]store.GlobalIdentityVOPRFKey, len(keys))
+		for i, key := range keys {
+			metadata[i] = store.GlobalIdentityVOPRFKey{KeyVersion: key.Version, Suite: key.Suite, PublicKey: key.PublicKey, ActivatedAt: key.ActivatedAt}
+		}
+		if err := registryStore.EnsureGlobalIdentityVOPRFKeys(ctx, metadata); err != nil {
+			return nil, err
+		}
 	}
 
 	registryService := service.New(registryStore, signingKey, service.Options{
-		TimestampSkew: cfg.TimestampSkew,
-		RegistryScope: registryScope,
+		TimestampSkew:                  cfg.TimestampSkew,
+		RegistryScope:                  cfg.RegistryScope,
 		ValuationMultiplierBasisPoints: cfg.ValuationMultiplierBasisPoints,
-		GlobalIdentityKeys: globalIdentityKeys,
-		Now:           now,
-		NewID:         options.NewID,
-		Logger:        options.Logger,
+		GlobalIdentityKeys:             globalIdentityKeys,
+		Now:                            now,
+		NewID:                          options.NewID,
+		Logger:                         options.Logger,
 	})
 	if err := registryService.VerifyState(ctx); err != nil {
-		return closeOnError(err)
+		return nil, err
 	}
 	if generated && options.Logger != nil {
 		options.Logger.Info(
@@ -236,80 +242,11 @@ func bootstrap(
 	}
 
 	return &Runtime{
-		Store:      registryStore,
-		Service:    registryService,
-		SigningKey: signingKey,
+		Store:              registryStore,
+		Service:            registryService,
+		SigningKey:         signingKey,
 		GlobalIdentityKeys: globalIdentityKeys,
 	}, nil
-}
-
-func InitializeProvisioned(
-	ctx context.Context,
-	cfg config.Config,
-	options Options,
-) (string, error) {
-	if cfg.GenerateSigningKey {
-		return "", fmt.Errorf(
-			"one-shot provisioned-key initialization requires REGISTRY_GENERATE_SIGNING_KEY=false",
-		)
-	}
-	if !protocol.IsRegistryScope(cfg.RegistryScope) {
-		return "", fmt.Errorf("REGISTRY_SCOPE is required and must contain a valid explicit registry scope")
-	}
-	registryStore, err := sqlite.Open(cfg.DatabasePath)
-	if err != nil {
-		return "", err
-	}
-	defer registryStore.Close()
-
-	persistedIdentity, err := registryStore.RegistryIdentity(ctx)
-	if err != nil {
-		return "", err
-	}
-	pristine, err := registryStore.PersistentStateIsPristine(ctx)
-	if err != nil {
-		return "", err
-	}
-	if persistedIdentity == nil && !pristine {
-		return "", fmt.Errorf(
-			"%w: durable records exist without a registry identity",
-			store.ErrInconsistentState,
-		)
-	}
-	signingKey, generated, err := identity.LoadOrGenerate(cfg.SigningKeyPath, false)
-	if err != nil {
-		return "", err
-	}
-	if generated {
-		return "", fmt.Errorf("provisioned-key initialization must never generate a signing key")
-	}
-
-	now := options.Now
-	if now == nil {
-		now = time.Now
-	}
-	expectedIdentity := store.RegistryIdentity{
-		ProtocolVersion: protocol.Version,
-		RegistryScope:   cfg.RegistryScope,
-		RegistryKeyID:   signingKey.KeyID(),
-		PublicKeyDER:    signingKey.PublicKeyDER(),
-		CreatedAt:       now().UTC().Truncate(time.Second).Format(time.RFC3339),
-	}
-	if err := registryStore.EnsureRegistryIdentity(ctx, expectedIdentity); err != nil {
-		return "", err
-	}
-	registryService := service.New(registryStore, signingKey, service.Options{
-		TimestampSkew: cfg.TimestampSkew,
-		RegistryScope: cfg.RegistryScope,
-		ValuationMultiplierBasisPoints: cfg.ValuationMultiplierBasisPoints,
-		Now:           now,
-		NewID:         options.NewID,
-		Logger:        options.Logger,
-	})
-	if err := registryService.VerifyState(ctx); err != nil {
-		return "", err
-	}
-	return signingKey.KeyID(), nil
 }
 
 func (runtime *Runtime) Close() error {

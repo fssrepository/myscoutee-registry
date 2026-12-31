@@ -160,6 +160,10 @@ func TestRegistryCaseFlagRetryAfterClearReturnsOriginalEventAndCurrentState(
 		registryCaseRegressionDeployment,
 		"case-idempotency",
 	)
+	checkInsertRollback(t, fixture.store, func() (bool, error) {
+		_, _, dup, err := fixture.store.AppendRegistryCaseEvent(t.Context(), flagInput, fixture.signRegistryCaseEvent)
+		return dup, err
+	}, "registry_cases", "registry_case_events")
 	flagEvent, flaggedCase, duplicate, err := fixture.store.AppendRegistryCaseEvent(
 		context.Background(),
 		flagInput,
@@ -477,6 +481,13 @@ func newRegistryCaseRegressionFixture(
 	t *testing.T,
 ) *registryCaseRegressionFixture {
 	t.Helper()
+	f := newAuditFixture(t)
+	insertRegistryCaseDeployment(t, f.store, registryCaseRegressionDeployment)
+	return f
+}
+
+func newAuditFixture(t *testing.T) *registryCaseRegressionFixture {
+	t.Helper()
 	registryStore, err := Open(filepath.Join(t.TempDir(), "registry.db"))
 	if err != nil {
 		t.Fatalf("open registry-case SQLite store: %v", err)
@@ -508,11 +519,6 @@ func newRegistryCaseRegressionFixture(
 	); err != nil {
 		t.Fatalf("seed registry-case identity: %v", err)
 	}
-	insertRegistryCaseDeployment(
-		t,
-		registryStore,
-		registryCaseRegressionDeployment,
-	)
 	return &registryCaseRegressionFixture{
 		store:          registryStore,
 		privateKey:     privateKey,

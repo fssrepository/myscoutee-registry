@@ -2,25 +2,37 @@ package sqlite
 
 import (
 	"context"
-	"sort"
+
+	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
 func (sqliteStore *Store) verifyOperatorNetworkStateRows(
 	ctx context.Context,
-	actions map[string]verifiedOperatorAction,
+	ordered []store.OperatorAuditEvent,
 ) error {
-	ordered := make([]verifiedOperatorAction, 0, len(actions))
-	for _, action := range actions {
-		ordered = append(ordered, action)
+	rows, err := sqliteStore.db.QueryContext(
+		ctx,
+		operatorNetworkStateSelect+" ORDER BY audit_index",
+	)
+	if err != nil {
+		return inconsistent("read direct operator network state rows", err)
 	}
-	sort.Slice(ordered, func(left, right int) bool {
-		return ordered[left].event.AuditIndex < ordered[right].event.AuditIndex
-	})
+	defer rows.Close()
 
 	current := make(map[string]operatorNetworkStateRow)
-	expected := make([]operatorNetworkStateRow, 0, len(ordered))
-	for _, verified := range ordered {
-		event := verified.event
+	actualIndex := 0
+	for rows.Next() {
+		actual, err := scanOperatorNetworkState(rows)
+		if err != nil {
+			return inconsistent("scan direct operator network state row", err)
+		}
+		if actualIndex >= len(ordered) {
+			return inconsistentMessage(
+				"operator network state row %d has no matching audit event",
+				actual.AuditIndex,
+			)
+		}
+		event := ordered[actualIndex]
 		state, exists := current[event.SubjectDeploymentID]
 		if !exists {
 			state = operatorNetworkStateRow{
@@ -31,35 +43,11 @@ func (sqliteStore *Store) verifyOperatorNetworkStateRows(
 
 		applyOperatorNetworkEvent(&state, event)
 		current[event.SubjectDeploymentID] = state
-		expected = append(expected, state)
-	}
-
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		operatorNetworkStateSelect+" ORDER BY audit_index",
-	)
-	if err != nil {
-		return inconsistent("read direct operator network state rows", err)
-	}
-	defer rows.Close()
-
-	actualIndex := 0
-	for rows.Next() {
-		actual, err := scanOperatorNetworkState(rows)
-		if err != nil {
-			return inconsistent("scan direct operator network state row", err)
-		}
-		if actualIndex >= len(expected) {
-			return inconsistentMessage(
-				"operator network state row %d has no matching audit event",
-				actual.AuditIndex,
-			)
-		}
-		if actual != expected[actualIndex] {
+		if actual != state {
 			return inconsistentMessage(
 				"operator network state row %d does not match audit event %s",
 				actual.AuditIndex,
-				expected[actualIndex].ActionID,
+				event.ActionID,
 			)
 		}
 		actualIndex++
@@ -67,11 +55,11 @@ func (sqliteStore *Store) verifyOperatorNetworkStateRows(
 	if err := rows.Err(); err != nil {
 		return inconsistent("iterate direct operator network state rows", err)
 	}
-	if actualIndex != len(expected) {
+	if actualIndex != len(ordered) {
 		return inconsistentMessage(
 			"operator network state row count is %d, expected %d",
 			actualIndex,
-			len(expected),
+			len(ordered),
 		)
 	}
 	return nil

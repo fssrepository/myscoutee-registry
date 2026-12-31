@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
@@ -104,6 +103,10 @@ func (sqliteStore *Store) OperatorClaims(
 	ctx context.Context,
 	query store.OperatorClaimQuery,
 ) (store.OperatorClaimPage, error) {
+	capacity, err := pageCapacity(query.Limit)
+	if err != nil {
+		return store.OperatorClaimPage{}, err
+	}
 	statement := operatorClaimStatusSelect + `
 		WHERE (? = '' OR verification_state = ?)
 		  AND deployment_id > ?
@@ -122,7 +125,7 @@ func (sqliteStore *Store) OperatorClaims(
 	}
 	defer rows.Close()
 
-	items := make([]store.OperatorClaimStatus, 0, query.Limit+1)
+	items := make([]store.OperatorClaimStatus, 0, capacity+1)
 	for rows.Next() {
 		status, err := scanOperatorClaimStatus(rows)
 		if err != nil {
@@ -207,12 +210,8 @@ func (sqliteStore *Store) DecideOperatorClaim(
 	if err != nil {
 		return store.OperatorClaimReview{}, false, err
 	}
-	if head.ReviewedAt != "" {
-		reviewedAt, parseErr := time.Parse(time.RFC3339Nano, input.ReviewedAt)
-		headAt, headParseErr := time.Parse(time.RFC3339Nano, head.ReviewedAt)
-		if parseErr != nil || headParseErr != nil || reviewedAt.Before(headAt) {
-			return store.OperatorClaimReview{}, false, store.ErrInconsistentState
-		}
+	if err := ensureAcceptedAtNotBeforeHead(input.ReviewedAt, head.ReviewedAt); err != nil {
+		return store.OperatorClaimReview{}, false, store.ErrInconsistentState
 	}
 
 	review := store.OperatorClaimReview{

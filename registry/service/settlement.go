@@ -159,7 +159,7 @@ func (registry *Service) SettlementHistoryForDeployment(
 		}
 		return protocol.SettlementQueryResponse{}, err
 	}
-	publicKey, err := parseStoredPublicKey(deployment.PublicKeyDER)
+	publicKey, err := protocol.ParsePublicKeyDER(deployment.PublicKeyDER)
 	if err != nil {
 		return protocol.SettlementQueryResponse{}, fmt.Errorf(
 			"%w: invalid deployment public key: %v",
@@ -227,26 +227,15 @@ func (registry *Service) validateSettlementPeriodCurrency(
 	currencyCode string,
 ) (int64, error) {
 	parsed, err := time.Parse("2006-01", period)
-	now := registry.canonicalNow()
-	latestComplete := time.Date(
-		now.Year(),
-		now.Month(),
-		1,
-		0,
-		0,
-		0,
-		0,
-		time.UTC,
-	).AddDate(0, -1, 0)
-	if err != nil || parsed.Format("2006-01") != period ||
-		parsed.After(latestComplete) {
+	latestComplete := monthStart(registry.canonicalNow()).AddDate(0, -1, 0)
+	if err != nil || parsed.After(latestComplete) {
 		return 0, requestError(
 			"invalid_request",
 			"period must be a completed UTC month in YYYY-MM form",
 		)
 	}
 	fractionDigits, supported := protocol.ISO4217FractionDigits(currencyCode)
-	if !supported || !currencyCodePattern.MatchString(currencyCode) {
+	if !supported {
 		return 0, requestError(
 			"invalid_request",
 			"currency must be a supported uppercase ISO-4217 settlement code",
@@ -270,8 +259,7 @@ func (registry *Service) validateSettlementHistoryQuery(
 		if item.value == "" {
 			continue
 		}
-		parsed, err := time.Parse("2006-01", item.value)
-		if err != nil || parsed.Format("2006-01") != item.value {
+		if !periodPattern.MatchString(item.value) {
 			return requestError(
 				"invalid_request",
 				item.name+" must be YYYY-MM",
@@ -281,7 +269,7 @@ func (registry *Service) validateSettlementHistoryQuery(
 	if query.CurrencyCode != "" {
 		if _, supported := protocol.ISO4217FractionDigits(
 			query.CurrencyCode,
-		); !supported || !currencyCodePattern.MatchString(query.CurrencyCode) {
+		); !supported {
 			return requestError(
 				"invalid_request",
 				"currency_code must be a supported uppercase ISO-4217 settlement currency",
@@ -320,47 +308,47 @@ func (registry *Service) settlementReceipt(
 ) protocol.SettlementReceipt {
 	entry := record.LedgerEntry
 	receipt := protocol.SettlementReceipt{
-		SettlementID:                       record.SettlementID,
-		Period:                             record.Period,
-		CurrencyCode:                       record.CurrencyCode,
-		FractionDigits:                     record.FractionDigits,
-		Revision:                           record.Revision,
-		SupersedesSettlementID:             record.SupersedesSettlementID,
-		RulesetVersion:                     record.RulesetVersion,
-		ValuationRulesetVersion:            record.ValuationRulesetVersion,
-		CommissionRateBasisPoints:          record.CommissionRateBasisPoints,
-		BaseValuationMultiplierBasisPoints: record.BaseValuationMultiplierBasisPoints,
-		RecentThreeMonthAverageMinor:       record.RecentThreeMonthAverageMinor,
-		PriorThreeMonthAverageMinor:        record.PriorThreeMonthAverageMinor,
-		EarlierThreeMonthAverageMinor:      record.EarlierThreeMonthAverageMinor,
-		RecentGrowthBasisPoints:            record.RecentGrowthBasisPoints,
-		PriorGrowthBasisPoints:             record.PriorGrowthBasisPoints,
-		AccelerationBasisPoints:            record.AccelerationBasisPoints,
-		ValuationAdjustmentBasisPoints:     record.ValuationAdjustmentBasisPoints,
+		SettlementID:                            record.SettlementID,
+		Period:                                  record.Period,
+		CurrencyCode:                            record.CurrencyCode,
+		FractionDigits:                          record.FractionDigits,
+		Revision:                                record.Revision,
+		SupersedesSettlementID:                  record.SupersedesSettlementID,
+		RulesetVersion:                          record.RulesetVersion,
+		ValuationRulesetVersion:                 record.ValuationRulesetVersion,
+		CommissionRateBasisPoints:               record.CommissionRateBasisPoints,
+		BaseValuationMultiplierBasisPoints:      record.BaseValuationMultiplierBasisPoints,
+		RecentThreeMonthAverageMinor:            record.RecentThreeMonthAverageMinor,
+		PriorThreeMonthAverageMinor:             record.PriorThreeMonthAverageMinor,
+		EarlierThreeMonthAverageMinor:           record.EarlierThreeMonthAverageMinor,
+		RecentGrowthBasisPoints:                 record.RecentGrowthBasisPoints,
+		PriorGrowthBasisPoints:                  record.PriorGrowthBasisPoints,
+		AccelerationBasisPoints:                 record.AccelerationBasisPoints,
+		ValuationAdjustmentBasisPoints:          record.ValuationAdjustmentBasisPoints,
 		EffectiveValuationMultiplierBasisPoints: record.EffectiveValuationMultiplierBasisPoints,
-		CommissionBasisMinor:               record.CommissionBasisMinor,
-		NetworkCommissionPoolMinor:         record.NetworkCommissionPoolMinor,
-		TTMCommissionBasisMinor:            record.TTMCommissionBasisMinor,
-		TTMNetworkCommissionPoolMinor:      record.TTMNetworkCommissionPoolMinor,
-		IndicativeNetworkValueMinor:        record.IndicativeNetworkValueMinor,
-		ValuationIsNonBinding:              true,
-		ThroughLedgerIndex:                 record.ThroughLedgerIndex,
-		ThroughAuditIndex:                  record.ThroughAuditIndex,
-		ThroughReviewIndex:                 record.ThroughReviewIndex,
-		ThroughEligibilityIndex:            record.ThroughEligibilityIndex,
-		LedgerHeadHash:                     record.LedgerHeadHash,
-		AuditHeadHash:                      record.AuditHeadHash,
-		ReviewHeadHash:                     record.ReviewHeadHash,
-		EligibilityHeadHash:                record.EligibilityHeadHash,
-		SourceFingerprint:                  record.SourceFingerprint,
-		AllocationHash:                     record.AllocationHash,
-		SettlementHash:                     record.SettlementHash,
-		LedgerIndex:                        entry.LedgerIndex,
-		EntryHash:                          entry.EntryHash,
-		PreviousEntryHash:                  entry.PreviousEntryHash,
-		AcceptedAt:                         record.AcceptedAt,
-		RegistryScope:                      registry.registryScope,
-		RegistryKeyID:                      record.RegistryKeyID,
+		CommissionBasisMinor:                    record.CommissionBasisMinor,
+		NetworkCommissionPoolMinor:              record.NetworkCommissionPoolMinor,
+		TTMCommissionBasisMinor:                 record.TTMCommissionBasisMinor,
+		TTMNetworkCommissionPoolMinor:           record.TTMNetworkCommissionPoolMinor,
+		IndicativeNetworkValueMinor:             record.IndicativeNetworkValueMinor,
+		ValuationIsNonBinding:                   true,
+		ThroughLedgerIndex:                      record.ThroughLedgerIndex,
+		ThroughAuditIndex:                       record.ThroughAuditIndex,
+		ThroughReviewIndex:                      record.ThroughReviewIndex,
+		ThroughEligibilityIndex:                 record.ThroughEligibilityIndex,
+		LedgerHeadHash:                          record.LedgerHeadHash,
+		AuditHeadHash:                           record.AuditHeadHash,
+		ReviewHeadHash:                          record.ReviewHeadHash,
+		EligibilityHeadHash:                     record.EligibilityHeadHash,
+		SourceFingerprint:                       record.SourceFingerprint,
+		AllocationHash:                          record.AllocationHash,
+		SettlementHash:                          record.SettlementHash,
+		LedgerIndex:                             entry.LedgerIndex,
+		EntryHash:                               entry.EntryHash,
+		PreviousEntryHash:                       entry.PreviousEntryHash,
+		AcceptedAt:                              record.AcceptedAt,
+		RegistryScope:                           registry.registryScope,
+		RegistryKeyID:                           record.RegistryKeyID,
 		Allocations: append(
 			[]protocol.SettlementAllocation(nil),
 			record.Allocations...,

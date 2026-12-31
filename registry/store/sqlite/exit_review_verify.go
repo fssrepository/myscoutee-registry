@@ -45,30 +45,10 @@ func (sqliteStore *Store) VerifyExitReviews(
 	if err != nil {
 		return err
 	}
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		exitReviewEventSelect+" ORDER BY event_index",
-	)
+	events, err := readAuditRows(ctx, sqliteStore.db, "exit review event chain", exitReviewEventSelect+" ORDER BY event_index", scanExitReviewEvent)
 	if err != nil {
-		return inconsistent("read exit review event chain", err)
+		return err
 	}
-	events := make([]store.ExitReviewEvent, 0)
-	for rows.Next() {
-		event, scanErr := scanExitReviewEvent(rows)
-		if scanErr != nil {
-			rows.Close()
-			return inconsistent("scan exit review event chain", scanErr)
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return inconsistent("iterate exit review event chain", err)
-	}
-	if err := rows.Close(); err != nil {
-		return inconsistent("close exit review event chain", err)
-	}
-
 	expectedIndex := int64(1)
 	previousHash := protocol.ExitReviewZeroHash
 	var previousAcceptedAt time.Time
@@ -76,7 +56,11 @@ func (sqliteStore *Store) VerifyExitReviews(
 	perReviewStatus := make(map[string]string)
 	perReviewEffectiveDate := make(map[string]string)
 	freezeSeen := make(map[string]bool)
-	eventCount := int64(0)
+	states, err := sqliteStore.db.QueryContext(ctx, exitReviewStateSelect+" ORDER BY event_index")
+	if err != nil {
+		return inconsistent("read exit review query rows", err)
+	}
+	defer states.Close()
 	for _, event := range events {
 		record, exists := records[event.ReviewID]
 		if !exists {
@@ -101,7 +85,6 @@ func (sqliteStore *Store) VerifyExitReviews(
 			event.RegistryKeyID != registryKeyID ||
 			event.RecordHash != record.RecordHash ||
 			!validHexID(event.EventID, "exe_", 32) ||
-			!validHexID(event.ReviewID, "exr_", 32) ||
 			!protocol.IsDigest(event.EvidenceHash) ||
 			!protocol.IsDigest(event.PayloadHash) ||
 			!protocol.IsDigest(event.EventHash) ||
@@ -113,12 +96,9 @@ func (sqliteStore *Store) VerifyExitReviews(
 				event.EventIndex,
 			)
 		}
-		effectiveDate, dateErr := time.Parse("2006-01-02", event.EffectiveDate)
+		_, dateErr := time.Parse(time.DateOnly, event.EffectiveDate)
 		if dateErr != nil ||
-			effectiveDate.Format("2006-01-02") != event.EffectiveDate ||
-			event.EffectiveDate < record.RecordDate ||
-			(perReviewEffectiveDate[event.ReviewID] != "" &&
-				event.EffectiveDate < perReviewEffectiveDate[event.ReviewID]) {
+			event.EffectiveDate < max(record.RecordDate, perReviewEffectiveDate[event.ReviewID]) {
 			return inconsistentMessage(
 				"exit review event %d has an invalid effective date",
 				event.EventIndex,
@@ -169,13 +149,13 @@ func (sqliteStore *Store) VerifyExitReviews(
 				event.EventIndex,
 			)
 		}
-		state, stateErr := scanExitReviewState(
-			sqliteStore.db.QueryRowContext(
-				ctx,
-				exitReviewStateSelect+" WHERE event_index = ?",
-				event.EventIndex,
-			),
-		)
+		if !states.Next() {
+			if err := states.Err(); err != nil {
+				return inconsistent("iterate exit review query rows", err)
+			}
+			return inconsistentMessage("read exit review event query row %d: missing", event.EventIndex)
+		}
+		state, stateErr := scanExitReviewState(states)
 		if stateErr != nil {
 			return inconsistent(
 				"read exit review event query row",
@@ -183,7 +163,7 @@ func (sqliteStore *Store) VerifyExitReviews(
 			)
 		}
 		expectedState := exitReviewStateFromEvent(record, event)
-		if !reflect.DeepEqual(state, expectedState) {
+		if state != expectedState {
 			return inconsistentMessage(
 				"exit review query row %d differs from its immutable event",
 				event.EventIndex,
@@ -198,7 +178,6 @@ func (sqliteStore *Store) VerifyExitReviews(
 		previousHash = event.EventHash
 		previousAcceptedAt = acceptedAt
 		expectedIndex++
-		eventCount++
 	}
 	for reviewID := range records {
 		if !freezeSeen[reviewID] {
@@ -208,16 +187,11 @@ func (sqliteStore *Store) VerifyExitReviews(
 			)
 		}
 	}
-	var stateCount int64
-	if err := sqliteStore.db.QueryRowContext(ctx, `
-		SELECT COUNT(*)
-		FROM exit_review_state_rows`).Scan(&stateCount); err != nil {
-		return inconsistent("count exit review query rows", err)
+	if states.Next() {
+		return inconsistentMessage("exit review event/query cardinality differs")
 	}
-	if stateCount != eventCount {
-		return inconsistentMessage(
-			"exit review event/query cardinality differs",
-		)
+	if err := states.Err(); err != nil {
+		return inconsistent("iterate exit review query rows", err)
 	}
 	return nil
 }
@@ -227,40 +201,20 @@ func (sqliteStore *Store) verifyExitReviewRecords(
 	registryKeyID string,
 	registryScope string,
 ) (map[string]store.ExitReviewRecord, error) {
-	rows, err := sqliteStore.db.QueryContext(ctx, `
-		SELECT review_id
-		FROM exit_reviews
-		ORDER BY review_id`)
-	if err != nil {
-		return nil, inconsistent("list frozen exit review records", err)
-	}
-	ids := make([]string, 0)
-	for rows.Next() {
-		var reviewID string
-		if err := rows.Scan(&reviewID); err != nil {
-			rows.Close()
-			return nil, inconsistent("scan frozen exit review ID", err)
-		}
-		ids = append(ids, reviewID)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, inconsistent("iterate frozen exit review IDs", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent("close frozen exit review ID rows", err)
-	}
-
 	tx, err := sqliteStore.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("begin exit review record verification: %w", err)
 	}
 	defer tx.Rollback()
-	records := make(map[string]store.ExitReviewRecord, len(ids))
-	for _, reviewID := range ids {
-		record, readErr := exitReviewRecordByID(ctx, tx, reviewID)
-		if readErr != nil {
-			return nil, inconsistent("read frozen exit review record", readErr)
+	frozen, err := readAuditRows(ctx, tx, "frozen exit review records", exitReviewRecordSelect+" ORDER BY review_id", scanExitReviewRecord)
+	if err != nil {
+		return nil, err
+	}
+	records := make(map[string]store.ExitReviewRecord, len(frozen))
+	for _, record := range frozen {
+		reviewID := record.ReviewID
+		if err := loadExitReviewDetails(ctx, tx, &record); err != nil {
+			return nil, inconsistent("read frozen exit review record", err)
 		}
 		if record.RulesetVersion != protocol.ExitReviewRulesetVersion ||
 			record.RegistryScope != registryScope ||

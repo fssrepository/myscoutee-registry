@@ -16,9 +16,9 @@ func TestVerifyOperatorActionSemanticsRejectsSecondTokenRedemption(t *testing.T)
 		tokenID  = "opt_00000000000000000000000000000001"
 	)
 	tokenHash := protocol.Digest([]byte("single-use-client-code"))
-	actions := map[string]verifiedOperatorAction{}
+	var actions []store.OperatorAuditEvent
 	add := func(event store.OperatorAuditEvent) {
-		actions[event.ActionID] = verifiedOperatorAction{event: event}
+		actions = append(actions, event)
 	}
 	add(store.OperatorAuditEvent{
 		AuditIndex:          1,

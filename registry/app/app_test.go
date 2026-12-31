@@ -3,8 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,142 +11,79 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
-func TestBootstrapPersistsIdentityAndRefusesKeyLossOrReplacement(t *testing.T) {
-	t.Parallel()
-
-	directory := t.TempDir()
-	cfg := testConfig(directory)
-	now := func() time.Time {
-		return time.Date(2026, 7, 28, 12, 0, 0, 0, time.UTC)
-	}
-
-	first, err := Bootstrap(context.Background(), cfg, Options{Now: now})
-	if err != nil {
-		t.Fatalf("first bootstrap: %v", err)
-	}
-	firstKeyID := first.SigningKey.KeyID()
-	if err := first.Close(); err != nil {
-		t.Fatalf("close first runtime: %v", err)
-	}
-
-	restarted, err := Bootstrap(context.Background(), cfg, Options{Now: now})
-	if err != nil {
-		t.Fatalf("restart bootstrap: %v", err)
-	}
-	if restarted.SigningKey.KeyID() != firstKeyID {
-		t.Fatalf("registry key changed across restart")
-	}
-	if err := restarted.Close(); err != nil {
-		t.Fatalf("close restarted runtime: %v", err)
-	}
-
-	originalKey, err := os.ReadFile(cfg.SigningKeyPath)
-	if err != nil {
-		t.Fatalf("read persisted signing key: %v", err)
-	}
-	if err := os.Remove(cfg.SigningKeyPath); err != nil {
-		t.Fatalf("remove signing key for loss test: %v", err)
-	}
-	if _, err := Bootstrap(context.Background(), cfg, Options{Now: now}); err == nil {
-		t.Fatalf("non-pristine registry must not generate a replacement for a lost key")
-	}
-
-	if err := os.WriteFile(cfg.SigningKeyPath, originalKey, 0o600); err != nil {
-		t.Fatalf("restore original signing key: %v", err)
-	}
-	otherPath := filepath.Join(directory, "other.pem")
-	if _, _, err := identity.LoadOrGenerate(otherPath, true); err != nil {
-		t.Fatalf("generate replacement test key: %v", err)
-	}
-	otherKey, err := os.ReadFile(otherPath)
-	if err != nil {
-		t.Fatalf("read replacement test key: %v", err)
-	}
-	if err := os.WriteFile(cfg.SigningKeyPath, otherKey, 0o600); err != nil {
-		t.Fatalf("replace configured key: %v", err)
-	}
-	if _, err := Bootstrap(context.Background(), cfg, Options{Now: now}); !errors.Is(err, store.ErrRegistryKeyMismatch) {
-		t.Fatalf("expected persisted identity mismatch, got %v", err)
-	}
+type stubIdentityStore struct {
+	persisted                   *store.RegistryIdentity
+	pristine                    bool
+	readErr, stateErr, writeErr error
+	written                     *store.RegistryIdentity
 }
 
-func TestBootstrapHonorsDisabledFirstRunGeneration(t *testing.T) {
-	t.Parallel()
-
-	cfg := testConfig(t.TempDir())
-	cfg.GenerateSigningKey = false
-	if _, err := Bootstrap(context.Background(), cfg, Options{}); err == nil {
-		t.Fatalf("missing key with generation disabled must fail")
-	}
+func (s *stubIdentityStore) RegistryIdentity(context.Context) (*store.RegistryIdentity, error) {
+	return s.persisted, s.readErr
+}
+func (s *stubIdentityStore) PersistentStateIsPristine(context.Context) (bool, error) {
+	return s.pristine, s.stateErr
+}
+func (s *stubIdentityStore) EnsureRegistryIdentity(_ context.Context, id store.RegistryIdentity) error {
+	s.written = &id
+	return s.writeErr
 }
 
-func TestBootstrapDoesNotSilentlyReuseKeyAfterDatabaseLoss(t *testing.T) {
-	t.Parallel()
-
-	directory := t.TempDir()
-	cfg := testConfig(directory)
-	runtime, err := Bootstrap(context.Background(), cfg, Options{})
-	if err != nil {
-		t.Fatalf("first bootstrap: %v", err)
-	}
-	if err := runtime.Close(); err != nil {
-		t.Fatalf("close first runtime: %v", err)
-	}
-	if err := os.Remove(cfg.DatabasePath); err != nil {
-		t.Fatalf("remove test database: %v", err)
-	}
-
-	if _, err := Bootstrap(context.Background(), cfg, Options{}); err == nil {
-		t.Fatalf("existing key plus lost database must not silently create a fresh registry")
-	}
-
-	cfg.GenerateSigningKey = false
-	if _, err := Bootstrap(context.Background(), cfg, Options{}); err == nil {
-		t.Fatalf("ordinary no-generation startup must still reject existing key plus lost database")
-	}
-}
-
-func TestProvisionedKeyRequiresOneShotInitialization(t *testing.T) {
-	t.Parallel()
-
-	directory := t.TempDir()
-	cfg := testConfig(directory)
-	cfg.GenerateSigningKey = false
-	provisionedKey, _, err := identity.LoadOrGenerate(cfg.SigningKeyPath, true)
-	if err != nil {
-		t.Fatalf("create externally provisioned test key: %v", err)
-	}
-	if _, err := Bootstrap(context.Background(), cfg, Options{}); err == nil {
-		t.Fatalf("ordinary startup must not initialize a pristine database from an existing key")
-	}
-	keyID, err := InitializeProvisioned(context.Background(), cfg, Options{})
-	if err != nil {
-		t.Fatalf("one-shot provisioned identity initialization: %v", err)
-	}
-	if keyID != provisionedKey.KeyID() {
-		t.Fatalf("initialized key ID = %s, want %s", keyID, provisionedKey.KeyID())
-	}
-	runtime, err := Bootstrap(context.Background(), cfg, Options{})
-	if err != nil {
-		t.Fatalf("ordinary startup after one-shot initialization: %v", err)
-	}
-	defer runtime.Close()
-	if runtime.SigningKey.KeyID() != provisionedKey.KeyID() {
-		t.Fatalf("runtime did not use the provisioned key")
-	}
-}
-
-func testConfig(directory string) config.Config {
-	return config.Config{
-		ListenAddress:       "127.0.0.1:0",
-		RegistryScope:       "example:test-primary",
-		DatabasePath:        filepath.Join(directory, "registry.db"),
-		SigningKeyPath:      filepath.Join(directory, "registry-key.pem"),
-		GenerateSigningKey:  true,
-		TimestampSkew:       5 * time.Minute,
-		MaxRequestBodyBytes: 64 * 1024,
-		CheckpointInterval:  time.Minute,
-		ShutdownTimeout:     5 * time.Second,
-		HealthcheckURL:      "http://127.0.0.1/healthz",
+func TestBindIdentity(t *testing.T) {
+	fault := errors.New("unavailable")
+	existing := &store.RegistryIdentity{}
+	for _, tc := range []struct {
+		name                                                     string
+		db                                                       stubIdentityStore
+		requireExisting, provisioned, disabled, allow, generated bool
+		loadErr, wantErr                                         error
+		fail, skipLoad, write                                    bool
+	}{
+		{name: "first start", db: stubIdentityStore{pristine: true}, allow: true, generated: true, write: true},
+		{name: "generation disabled", db: stubIdentityStore{pristine: true}, disabled: true, loadErr: fault, wantErr: fault},
+		{name: "restart", db: stubIdentityStore{persisted: existing, stateErr: fault}, write: true},
+		{name: "missing key", db: stubIdentityStore{persisted: existing}, loadErr: fault, wantErr: fault},
+		{name: "replacement", db: stubIdentityStore{persisted: existing}, write: true, wantErr: store.ErrRegistryKeyMismatch},
+		{name: "lost database", db: stubIdentityStore{pristine: true}, allow: true, fail: true},
+		{name: "lost database without generation", db: stubIdentityStore{pristine: true}, disabled: true, fail: true},
+		{name: "explicit initialization", db: stubIdentityStore{pristine: true}, provisioned: true, disabled: true, write: true},
+		{name: "generated during provisioning", db: stubIdentityStore{pristine: true}, provisioned: true, disabled: true, generated: true, fail: true},
+		{name: "uninitialized operational command", db: stubIdentityStore{pristine: true}, requireExisting: true, fail: true, skipLoad: true},
+		{name: "orphan records", wantErr: store.ErrInconsistentState, skipLoad: true},
+		{name: "cannot read identity", db: stubIdentityStore{readErr: fault}, wantErr: fault, skipLoad: true},
+		{name: "cannot check state", db: stubIdentityStore{stateErr: fault}, wantErr: fault, skipLoad: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Config{RegistryScope: "example:test-primary", SigningKeyPath: "key", GenerateSigningKey: !tc.disabled}
+			if tc.write {
+				tc.db.writeErr = tc.wantErr
+			}
+			key := new(identity.SigningKey)
+			calls := 0
+			load := func(path string, allow bool) (*identity.SigningKey, bool, error) {
+				calls++
+				if path != "key" || allow != tc.allow {
+					t.Fatalf("load(%q, %t)", path, allow)
+				}
+				return key, tc.generated, tc.loadErr
+			}
+			now := func() time.Time { return time.Unix(1, 123) }
+			got, generated, err := bindIdentity(t.Context(), &tc.db, cfg, now, tc.requireExisting, tc.provisioned, load)
+			if tc.fail && err == nil || !tc.fail && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error %v, want %v", err, tc.wantErr)
+			}
+			if calls > 1 || (calls == 0) != tc.skipLoad || (tc.db.written != nil) != tc.write {
+				t.Fatalf("loads %d, write %+v", calls, tc.db.written)
+			}
+			if w := tc.db.written; w != nil && (w.RegistryScope != cfg.RegistryScope || w.CreatedAt != "1970-01-01T00:00:01Z") {
+				t.Fatalf("identity %+v", w)
+			}
+			if err == nil && (got != key || generated != tc.generated) {
+				t.Fatal("unexpected key or generation status")
+			}
+			if err != nil && (got != nil || generated) {
+				t.Fatal("failed startup returned a key")
+			}
+		})
 	}
 }

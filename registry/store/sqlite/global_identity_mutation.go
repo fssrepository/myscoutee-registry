@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
@@ -97,10 +96,11 @@ func (sqliteStore *Store) ApplyGlobalIdentityMutation(
 	if !errors.Is(err, store.ErrNotFound) {
 		return store.GlobalIdentityLink{}, store.GlobalIdentityEvent{}, false, err
 	}
-	if err := ensureGlobalIdentityNonceAvailable(
+	if err := ensureGlobalIdentityRequestAvailable(
 		ctx,
 		tx,
 		input.DeploymentID,
+		input.IdempotencyKey,
 		input.Nonce,
 		input.RequestHash,
 	); err != nil {
@@ -579,28 +579,38 @@ func insertGlobalIdentityLinkHistory(
 	return nil
 }
 
-func ensureGlobalIdentityNonceAvailable(
+// Called after replaying exact retries. Staged chunks reserve their request
+// identifiers immediately, even before a completing event exists.
+func ensureGlobalIdentityRequestAvailable(
 	ctx context.Context,
 	tx *sql.Tx,
-	deploymentID string,
-	nonce string,
-	requestHash string,
+	deploymentID, idempotencyKey, nonce, requestHash string,
 ) error {
-	var persisted string
+	var used bool
+	var persisted sql.NullString
 	err := tx.QueryRowContext(ctx, `
-		SELECT request_hash
-		FROM global_identity_events
-		WHERE deployment_id = ? AND request_nonce = ?`,
-		deploymentID,
-		nonce,
-	).Scan(&persisted)
-	if errors.Is(err, sql.ErrNoRows) {
+  SELECT EXISTS (
+   SELECT 1 FROM global_identity_events
+   WHERE deployment_id = ?1 AND idempotency_key = ?2
+   UNION ALL
+   SELECT 1 FROM global_identity_presence_chunks
+   WHERE deployment_id = ?1 AND idempotency_key = ?2
+  ), COALESCE(
+   (SELECT request_hash FROM global_identity_presence_chunks
+    WHERE deployment_id = ?1 AND request_nonce = ?3),
+   (SELECT request_hash FROM global_identity_events
+    WHERE deployment_id = ?1 AND request_nonce = ?3)
+  )`, deploymentID, idempotencyKey, nonce).Scan(&used, &persisted)
+	if err != nil {
+		return fmt.Errorf("read global identity request identifiers: %w", err)
+	}
+	if used {
+		return store.ErrIdempotencyConflict
+	}
+	if !persisted.Valid {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("read global identity event nonce: %w", err)
-	}
-	if persisted != requestHash {
+	if persisted.String != requestHash {
 		return store.ErrReplayConflict
 	}
 	return store.ErrInconsistentState
@@ -692,8 +702,7 @@ func globalIdentityLinkHistoryAtEvent(
 	queryer queryRower,
 	eventIndex int64,
 ) (store.GlobalIdentityLink, error) {
-	var link store.GlobalIdentityLink
-	if err := queryer.QueryRowContext(ctx, `
+	return scanGlobalIdentityLink(queryer.QueryRowContext(ctx, `
 		SELECT
 			link_id,
 			deployment_id,
@@ -713,29 +722,7 @@ func globalIdentityLinkHistoryAtEvent(
 		WHERE event_index = ?`,
 		eventIndex,
 		eventIndex,
-	).Scan(
-		&link.LinkID,
-		&link.DeploymentID,
-		&link.GlobalIdentityID,
-		&link.Status,
-		&link.KeyVersion,
-		&link.Suite,
-		&link.NetworkIdentityCommitment,
-		&link.ConsentVersion,
-		&link.ConsentEvidenceCommitment,
-		&link.VerifiedAt,
-		&link.ActiveFromPeriod,
-		&link.InactiveFromPeriod,
-		&link.LatestEventIndex,
-		&link.LatestEventHash,
-	); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.GlobalIdentityLink{}, store.ErrNotFound
-		}
-		return store.GlobalIdentityLink{},
-			fmt.Errorf("read global identity link history: %w", err)
-	}
-	return link, nil
+	))
 }
 
 func scanGlobalIdentityLink(
@@ -815,12 +802,7 @@ func globalIdentityVOPRFKeyTx(
 }
 
 func ensureGlobalIdentityAcceptedAt(acceptedAt, headAt string) error {
-	if headAt == "" {
-		return nil
-	}
-	accepted, acceptedErr := time.Parse(time.RFC3339Nano, acceptedAt)
-	head, headErr := time.Parse(time.RFC3339Nano, headAt)
-	if acceptedErr != nil || headErr != nil || accepted.Before(head) {
+	if err := ensureAcceptedAtNotBeforeHead(acceptedAt, headAt); err != nil {
 		return store.ErrAcceptedAtBeforeHead
 	}
 	return nil

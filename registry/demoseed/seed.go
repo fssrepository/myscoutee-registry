@@ -97,18 +97,45 @@ func deterministicID(prefix string, index int64) string {
 	return fmt.Sprintf("%s%032x", prefix, index)
 }
 
+type openRegistry func(context.Context, config.Config, app.Options) (*app.Runtime, error)
+
+type seedService interface {
+	VerifyState(context.Context) error
+	FinalizeCompletedCheckpoints(context.Context) error
+	RegisterDeployment(context.Context, protocol.RegistrationRequest) (protocol.RegistrationResponse, error)
+	SubmitBatch(context.Context, protocol.BatchRequest) (protocol.BatchResponse, error)
+	SubmitRevenueBatch(context.Context, protocol.RevenueBatchRequest) (protocol.RevenueBatchResponse, error)
+	ApplyOperatorAction(context.Context, protocol.OperatorActionRequest) (protocol.OperatorActionResponse, error)
+	ApproveOperatorClaim(context.Context, service.OperatorClaimApproval) (protocol.OperatorClaimReviewResult, error)
+	OperatorClaimForReview(context.Context, string) (protocol.OperatorClaimReviewDetail, error)
+	PublishAnnouncement(context.Context, protocol.AnnouncementDraft) (protocol.AnnouncementPublishResult, error)
+	SettlementHistoryForAdmin(context.Context, store.SettlementHistoryQuery) (store.SettlementHistoryPage, error)
+	RevenueSummary(context.Context, string, string, string, string) (protocol.RevenueSummary, error)
+	CalculateSettlement(context.Context, string, string) (protocol.SettlementCalculationResult, error)
+}
+
+type baseline struct {
+	store   app.DemoStore
+	service seedService
+	scope   string
+}
+
 func Seed(
 	ctx context.Context,
 	cfg config.Config,
 	logger *slog.Logger,
 ) (Summary, error) {
+	return seed(ctx, cfg, logger, app.Bootstrap)
+}
+
+func seed(ctx context.Context, cfg config.Config, logger *slog.Logger, open openRegistry) (Summary, error) {
 	if err := validateDemoConfig(cfg); err != nil {
 		return Summary{}, err
 	}
 
 	clock := &mutableClock{value: seedTime}
 	ids := &deterministicIDs{}
-	runtime, err := app.Bootstrap(ctx, cfg, app.Options{
+	runtime, err := open(ctx, cfg, app.Options{
 		Now:    clock.Now,
 		NewID:  ids.New,
 		Logger: logger,
@@ -117,12 +144,16 @@ func Seed(
 		return Summary{}, fmt.Errorf("bootstrap isolated demo registry: %w", err)
 	}
 	defer runtime.Close()
+	return (baseline{runtime.Store, runtime.Service, cfg.RegistryScope}).seed(ctx, clock)
+}
+
+func (b baseline) seed(ctx context.Context, clock *mutableClock) (Summary, error) {
 
 	digest := protocol.Digest([]byte(seedDefinition))
-	complete, err := runtime.Store.BeginDemoSeed(
+	complete, err := b.store.BeginDemoSeed(
 		ctx,
 		Version,
-		cfg.RegistryScope,
+		b.scope,
 		digest,
 		seedTime.Format(time.RFC3339),
 	)
@@ -130,75 +161,81 @@ func Seed(
 		return Summary{}, err
 	}
 	if complete {
-		if err := runtime.Service.VerifyState(ctx); err != nil {
+		if err := b.service.VerifyState(ctx); err != nil {
 			return Summary{}, fmt.Errorf(
 				"verify existing seeded demo registry: %w",
 				err,
 			)
 		}
-		head, err := runtime.Store.LedgerHead(ctx)
+		// The baseline marker precedes the settlement. A failure between the
+		// two must be resumable without replaying the initial ledger.
+		clock.value = completionTime
+		if err := b.ensureSettlement(ctx, completionTime); err != nil {
+			return Summary{}, err
+		}
+		head, err := b.store.LedgerHead(ctx)
 		if err != nil {
 			return Summary{}, err
 		}
 		return Summary{
 			SeedVersion:   Version,
-			RegistryScope: cfg.RegistryScope,
+			RegistryScope: b.scope,
 			LedgerEntries: head.EntryCount,
 			AlreadySeeded: true,
 		}, nil
 	}
 
-	deployments, err := seedDeployments(ctx, runtime.Service, cfg.RegistryScope)
+	deployments, err := seedDeployments(ctx, b.service, b.scope, protocol.EncodePublicKey)
 	if err != nil {
 		return Summary{}, err
 	}
-	if err := seedLedger(ctx, runtime.Service, cfg.RegistryScope, deployments); err != nil {
+	if err := seedLedger(ctx, b.service, b.scope, deployments); err != nil {
 		return Summary{}, err
 	}
 	if err := seedOperatorNetwork(
 		ctx,
-		runtime.Service,
-		cfg.RegistryScope,
+		b.service,
+		b.scope,
 		deployments,
 	); err != nil {
 		return Summary{}, err
 	}
-	if err := seedAnnouncements(ctx, runtime.Service); err != nil {
+	if err := seedAnnouncements(ctx, b.service); err != nil {
 		return Summary{}, err
 	}
 
 	clock.value = completionTime
-	if err := runtime.Service.FinalizeCompletedCheckpoints(ctx); err != nil {
+	if err := b.service.FinalizeCompletedCheckpoints(ctx); err != nil {
 		return Summary{}, fmt.Errorf("finalize demo checkpoint: %w", err)
 	}
-	if err := runtime.Service.VerifyState(ctx); err != nil {
+	if err := b.service.VerifyState(ctx); err != nil {
 		return Summary{}, fmt.Errorf("verify generated demo registry: %w", err)
 	}
 	expected := sqlite.DemoSeedExpectedState{
-		Deployments:            4,
-		UsedNonces:             36,
-		IdempotencyRecords:     36,
-		LedgerEntries:          32,
-		MerkleNodes:            31,
-		LedgerWeightRows:       28,
-		MAUBatches:             28,
-		RevenueBatches:         4,
-		RevenueQueryRows:       4,
-		Checkpoints:            1,
-		OperatorAuditEvents:    4,
-		OperatorActionNonces:   4,
-		OperatorNetworkRows:    4,
-		ClaimSubmissions:       3,
-		ClaimReviews:           2,
-		ClaimStatuses:          3,
+		Deployments:             4,
+		UsedNonces:              36,
+		IdempotencyRecords:      36,
+		LedgerEntries:           32,
+		MerkleNodes:             31,
+		LedgerWeightRows:        28,
+		MAUBatches:              28,
+		RevenueBatches:          4,
+		RevenueQueryRows:        4,
+		Checkpoints:             1,
+		OperatorAuditEvents:     4,
+		OperatorActionNonces:    4,
+		OperatorNetworkRows:     4,
+		ClaimSubmissions:        3,
+		ClaimReviews:            2,
+		ClaimStatuses:           3,
 		ClaimEligibilityEvents:  0,
 		ClaimEligibilityCurrent: 3,
-		Announcements:          2,
+		Announcements:           2,
 	}
-	if err := runtime.Store.CompleteDemoSeed(
+	if err := b.store.CompleteDemoSeed(
 		ctx,
 		Version,
-		cfg.RegistryScope,
+		b.scope,
 		digest,
 		completionTime.Format(time.RFC3339),
 		expected,
@@ -207,20 +244,20 @@ func Seed(
 	}
 	if err := ensureDemoSettlement(
 		ctx,
-		runtime.Service,
-		cfg.RegistryScope,
+		b.service,
+		b.scope,
 		deployments[0],
 		completionTime,
 	); err != nil {
 		return Summary{}, err
 	}
-	if err := runtime.Service.VerifyState(ctx); err != nil {
+	if err := b.service.VerifyState(ctx); err != nil {
 		return Summary{}, fmt.Errorf(
 			"verify generated demo settlement: %w",
 			err,
 		)
 	}
-	head, err := runtime.Store.LedgerHead(ctx)
+	head, err := b.store.LedgerHead(ctx)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -231,7 +268,7 @@ func Seed(
 	}
 	return Summary{
 		SeedVersion:   Version,
-		RegistryScope: cfg.RegistryScope,
+		RegistryScope: b.scope,
 		DeploymentIDs: deploymentIDs,
 		LedgerEntries: head.EntryCount,
 		AlreadySeeded: false,
@@ -249,11 +286,15 @@ func RefreshQualifiedMAU(
 	logger *slog.Logger,
 	now time.Time,
 ) (RefreshSummary, error) {
+	return refresh(ctx, cfg, logger, now, app.BootstrapExisting)
+}
+
+func refresh(ctx context.Context, cfg config.Config, logger *slog.Logger, now time.Time, open openRegistry) (RefreshSummary, error) {
 	if err := validateDemoConfig(cfg); err != nil {
 		return RefreshSummary{}, err
 	}
 	now = now.UTC().Truncate(time.Second)
-	runtime, err := app.BootstrapExisting(ctx, cfg, app.Options{
+	runtime, err := open(ctx, cfg, app.Options{
 		Now:    func() time.Time { return now },
 		Logger: logger,
 	})
@@ -264,12 +305,16 @@ func RefreshQualifiedMAU(
 		)
 	}
 	defer runtime.Close()
+	return (baseline{runtime.Store, runtime.Service, cfg.RegistryScope}).refresh(ctx, now)
+}
+
+func (b baseline) refresh(ctx context.Context, now time.Time) (RefreshSummary, error) {
 
 	digest := protocol.Digest([]byte(seedDefinition))
-	complete, err := runtime.Store.BeginDemoSeed(
+	complete, err := b.store.BeginDemoSeed(
 		ctx,
 		Version,
-		cfg.RegistryScope,
+		b.scope,
 		digest,
 		seedTime.Format(time.RFC3339),
 	)
@@ -281,15 +326,7 @@ func RefreshQualifiedMAU(
 			"demo QMAU refresh requires a completed baseline",
 		)
 	}
-	firstDeployment := demoDeployment(1)
-	firstDeployment.ID = deterministicID("dep_", 1)
-	if err := ensureDemoSettlement(
-		ctx,
-		runtime.Service,
-		cfg.RegistryScope,
-		firstDeployment,
-		now,
-	); err != nil {
+	if err := b.ensureSettlement(ctx, now); err != nil {
 		return RefreshSummary{}, err
 	}
 
@@ -299,7 +336,7 @@ func RefreshQualifiedMAU(
 		deployment := demoDeployment(deploymentIndex)
 		deployment.ID = deterministicID("dep_", int64(deploymentIndex))
 		for _, period := range periods {
-			exists, err := runtime.Store.HasQualifiedMAU(
+			exists, err := b.store.HasQualifiedMAU(
 				ctx,
 				deployment.ID,
 				period,
@@ -312,12 +349,12 @@ func RefreshQualifiedMAU(
 			}
 			request := qmauRequestAt(
 				deployment,
-				cfg.RegistryScope,
+				b.scope,
 				deploymentIndex,
 				period,
 				now,
 			)
-			if _, err := runtime.Service.SubmitBatch(ctx, request); err != nil {
+			if _, err := b.service.SubmitBatch(ctx, request); err != nil {
 				return RefreshSummary{}, fmt.Errorf(
 					"append refreshed demo QMAU for deployment %d period %s: %w",
 					deploymentIndex,
@@ -328,7 +365,7 @@ func RefreshQualifiedMAU(
 			added++
 		}
 	}
-	if err := runtime.Service.VerifyState(ctx); err != nil {
+	if err := b.service.VerifyState(ctx); err != nil {
 		return RefreshSummary{}, fmt.Errorf(
 			"verify refreshed demo QMAU state: %w",
 			err,
@@ -340,10 +377,13 @@ func RefreshQualifiedMAU(
 	}, nil
 }
 
+type publicKeyEncoder func(ed25519.PublicKey) (string, []byte, error)
+
 func seedDeployments(
 	ctx context.Context,
-	registry *service.Service,
+	registry seedService,
 	registryScope string,
+	encode publicKeyEncoder,
 ) ([]seedDeployment, error) {
 	specifications := make([]seedDeployment, 4)
 	for index := range specifications {
@@ -354,7 +394,7 @@ func seedDeployments(
 			specifications[index].PrivateKey,
 			registryScope,
 			index+1,
-			specifications[index].SoftwareVersion,
+			specifications[index].SoftwareVersion, encode,
 		)
 		if err != nil {
 			return nil, err
@@ -383,7 +423,7 @@ func seedDeployments(
 
 func seedLedger(
 	ctx context.Context,
-	registry *service.Service,
+	registry seedService,
 	registryScope string,
 	deployments []seedDeployment,
 ) error {
@@ -437,9 +477,15 @@ func seedLedger(
 // registry calculation used by an administrator. It is deliberately guarded
 // by the immutable settlement history, so a long-lived demo registry receives
 // the baseline once without creating a revision on every QMAU refresh.
+func (b baseline) ensureSettlement(ctx context.Context, now time.Time) error {
+	first := demoDeployment(1)
+	first.ID = deterministicID("dep_", 1)
+	return ensureDemoSettlement(ctx, b.service, b.scope, first, now)
+}
+
 func ensureDemoSettlement(
 	ctx context.Context,
-	registry *service.Service,
+	registry seedService,
 	registryScope string,
 	deployment seedDeployment,
 	now time.Time,
@@ -518,7 +564,7 @@ func ensureDemoSettlement(
 
 func seedOperatorNetwork(
 	ctx context.Context,
-	registry *service.Service,
+	registry seedService,
 	registryScope string,
 	deployments []seedDeployment,
 ) error {
@@ -618,7 +664,7 @@ func seedOperatorNetwork(
 
 func seedAnnouncements(
 	ctx context.Context,
-	registry *service.Service,
+	registry seedService,
 ) error {
 	drafts := []protocol.AnnouncementDraft{
 		{
@@ -721,9 +767,10 @@ func registrationRequest(
 	registryScope string,
 	index int,
 	softwareVersion string,
+	encode publicKeyEncoder,
 ) (protocol.RegistrationRequest, error) {
 	publicKey := privateKey.Public().(ed25519.PublicKey)
-	encodedPublicKey, publicKeyDER, err := protocol.EncodePublicKey(publicKey)
+	encodedPublicKey, publicKeyDER, err := encode(publicKey)
 	if err != nil {
 		return protocol.RegistrationRequest{}, err
 	}
@@ -1002,12 +1049,12 @@ func settlementRevenueRequest(
 		RulesetVersion:            protocol.RevenueRulesetVersion,
 		CommissionRateBasisPoints: protocol.RevenueCommissionBasisPoints,
 		Currencies: []protocol.RevenueCurrency{{
-			CurrencyCode:             "USD",
-			FractionDigits:           2,
-			CapturedMinor:            commissionBasisMinor,
-			RefundedMinor:            0,
-			NetMinor:                 commissionBasisMinor,
-			CommissionBasisMinor:     commissionBasisMinor,
+			CurrencyCode:         "USD",
+			FractionDigits:       2,
+			CapturedMinor:        commissionBasisMinor,
+			RefundedMinor:        0,
+			NetMinor:             commissionBasisMinor,
+			CommissionBasisMinor: commissionBasisMinor,
 			EstimatedCommissionMinor: protocol.RevenueCommissionMinor(
 				commissionBasisMinor,
 			),

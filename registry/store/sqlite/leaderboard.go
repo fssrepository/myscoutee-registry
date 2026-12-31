@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
@@ -252,41 +253,31 @@ const leaderboardStateCTE = `
 func (sqliteStore *Store) LeaderboardBoundary(
 	ctx context.Context,
 ) (store.LeaderboardBoundary, error) {
-	ledgerHead, err := sqliteStore.LedgerHead(ctx)
+	// The first page pins all five heads to the same SQLite snapshot, even
+	// when another process commits between HTTP requests. Empty chains have
+	// index zero and the protocol's zero hash.
+	var boundary store.LeaderboardBoundary
+	err := sqliteStore.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(ledger_index, 0), COALESCE(entry_hash, ?1),
+			COALESCE(audit_index, 0), COALESCE(audit_hash, ?1),
+			COALESCE(review_index, 0), COALESCE(review_hash, ?1),
+			COALESCE(eligibility_index, 0), COALESCE(eligibility_hash, ?1),
+			COALESCE(event_index, 0), COALESCE(event_hash, ?1)
+		FROM (SELECT 1)
+		LEFT JOIN (SELECT ledger_index, entry_hash FROM ledger_entries ORDER BY ledger_index DESC LIMIT 1) ON true
+		LEFT JOIN (SELECT audit_index, audit_hash FROM operator_audit_events ORDER BY audit_index DESC LIMIT 1) ON true
+		LEFT JOIN (SELECT review_index, review_hash FROM operator_claim_reviews ORDER BY review_index DESC LIMIT 1) ON true
+		LEFT JOIN (SELECT eligibility_index, eligibility_hash FROM operator_claim_eligibility_events ORDER BY eligibility_index DESC LIMIT 1) ON true
+		LEFT JOIN (SELECT event_index, event_hash FROM ownership_transfer_events ORDER BY event_index DESC LIMIT 1) ON true`,
+		protocol.ZeroHash,
+	).Scan(&boundary.LedgerIndex, &boundary.LedgerHash, &boundary.AuditIndex, &boundary.AuditHash,
+		&boundary.ReviewIndex, &boundary.ReviewHash, &boundary.EligibilityIndex, &boundary.EligibilityHash,
+		&boundary.TransferEventIndex, &boundary.TransferEventHash)
 	if err != nil {
-		return store.LeaderboardBoundary{}, err
+		return store.LeaderboardBoundary{}, fmt.Errorf("read leaderboard boundary: %w", err)
 	}
-	auditHead, err := sqliteStore.OperatorAuditHead(ctx)
-	if err != nil {
-		return store.LeaderboardBoundary{}, err
-	}
-	reviewHead, err := operatorClaimReviewHeadQuery(ctx, sqliteStore.db)
-	if err != nil {
-		return store.LeaderboardBoundary{}, err
-	}
-	eligibilityHead, err := operatorClaimEligibilityHeadQuery(
-		ctx,
-		sqliteStore.db,
-	)
-	if err != nil {
-		return store.LeaderboardBoundary{}, err
-	}
-	transferHead, err := sqliteStore.OwnershipTransferHead(ctx)
-	if err != nil {
-		return store.LeaderboardBoundary{}, err
-	}
-	return store.LeaderboardBoundary{
-		LedgerIndex:        ledgerHead.LedgerIndex,
-		AuditIndex:         auditHead.AuditIndex,
-		ReviewIndex:        reviewHead.ReviewIndex,
-		EligibilityIndex:   eligibilityHead.EligibilityIndex,
-		TransferEventIndex: transferHead.EventIndex,
-		LedgerHash:         ledgerHead.EntryHash,
-		AuditHash:          auditHead.AuditHash,
-		ReviewHash:         reviewHead.ReviewHash,
-		EligibilityHash:    eligibilityHead.EligibilityHash,
-		TransferEventHash:  transferHead.EventHash,
-	}, nil
+	return boundary, nil
 }
 
 func (sqliteStore *Store) LeaderboardTotals(
@@ -374,6 +365,10 @@ func (sqliteStore *Store) LeaderboardRows(
 	ctx context.Context,
 	query store.LeaderboardQuery,
 ) ([]store.LeaderboardRecord, error) {
+	capacity, err := pageCapacity(query.Limit)
+	if err != nil {
+		return nil, err
+	}
 	var statement string
 	switch query.View {
 	case "claimed":
@@ -515,7 +510,7 @@ func (sqliteStore *Store) LeaderboardRows(
 	}
 	defer rows.Close()
 
-	records := make([]store.LeaderboardRecord, 0, query.Limit)
+	records := make([]store.LeaderboardRecord, 0, capacity)
 	for rows.Next() {
 		var record store.LeaderboardRecord
 		if err := rows.Scan(
@@ -544,6 +539,10 @@ func (sqliteStore *Store) LeaderboardDeployments(
 	ctx context.Context,
 	query store.LeaderboardDeploymentQuery,
 ) ([]store.LeaderboardDeploymentRecord, error) {
+	capacity, err := pageCapacity(query.Limit)
+	if err != nil {
+		return nil, err
+	}
 	hasAfter := 0
 	if query.HasAfter {
 		hasAfter = 1
@@ -597,7 +596,7 @@ func (sqliteStore *Store) LeaderboardDeployments(
 	}
 	defer rows.Close()
 
-	records := make([]store.LeaderboardDeploymentRecord, 0, query.Limit)
+	records := make([]store.LeaderboardDeploymentRecord, 0, capacity)
 	for rows.Next() {
 		var record store.LeaderboardDeploymentRecord
 		if err := rows.Scan(

@@ -272,7 +272,9 @@ and creates a new
 client-token hash; the registry records the issuing deployment, token ID/hash,
 source claim action ID, source private-record hash, and new claim boundary in
 the same transaction. The source approval timestamp must be no later than both
-the token issue and redemption acceptance timestamps.
+the token issue and redemption acceptance timestamps. The issuer must retain
+the same claim action from issue through redemption. Audit order distinguishes
+a replacement claim approved in the same second as token issuance.
 The copied claim appears in the existing list/show/approve CLI flow and must
 be approved independently. In both cases each deployment's identity,
 accounting rows, MAU receipts, and ledger ownership remain separately

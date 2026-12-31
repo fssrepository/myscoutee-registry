@@ -11,7 +11,7 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
-func runCalculateSettlement(args []string, stdout io.Writer) error {
+func (commands registryCommands) runCalculateSettlement(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("calculate-settlement", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	period := flags.String(
@@ -49,7 +49,7 @@ func runCalculateSettlement(args []string, stdout io.Writer) error {
 			"calculate-settlement requires --period and --currency",
 		)
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -68,7 +68,7 @@ func runCalculateSettlement(args []string, stdout io.Writer) error {
 	})
 }
 
-func runSettlements(args []string, stdout io.Writer) error {
+func (commands registryCommands) runSettlements(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("settlements", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	period := flags.String("period", "", "optional exact YYYY-MM period")
@@ -113,7 +113,7 @@ func runSettlements(args []string, stdout io.Writer) error {
 	if err != nil || help {
 		return err
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {

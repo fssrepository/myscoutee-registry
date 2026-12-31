@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -92,6 +93,7 @@ func TestOperatorClaimReviewReasonCodeIsBoundedMachineData(t *testing.T) {
 	for _, invalid := range []string{
 		"",
 		"no",
+		strings.Repeat("x", 65), "{bc", "ab{",
 		"Contains-Personal-Text",
 		"identity_not_verified",
 		"reviewer@example.test",

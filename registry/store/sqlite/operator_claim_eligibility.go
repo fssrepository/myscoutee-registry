@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
@@ -167,30 +166,26 @@ func (sqliteStore *Store) DecideOperatorClaimEligibility(
 		return store.OperatorClaimEligibility{}, false,
 			store.ErrInconsistentState
 	}
-	if head.DecidedAt != "" {
-		decidedAt, parseErr := time.Parse(time.RFC3339Nano, input.DecidedAt)
-		headAt, headParseErr := time.Parse(time.RFC3339Nano, head.DecidedAt)
-		if parseErr != nil || headParseErr != nil || decidedAt.Before(headAt) {
-			return store.OperatorClaimEligibility{}, false,
-				store.ErrInconsistentState
-		}
+	if err := ensureAcceptedAtNotBeforeHead(input.DecidedAt, head.DecidedAt); err != nil {
+		return store.OperatorClaimEligibility{}, false,
+			store.ErrInconsistentState
 	}
 
 	decision := store.OperatorClaimEligibility{
-		EligibilityIndex:         head.EligibilityIndex + 1,
-		EligibilityID:            input.CandidateEligibilityID,
-		DeploymentID:             input.DeploymentID,
-		ClaimActionID:            input.ClaimActionID,
-		GroupID:                  input.GroupID,
-		LegalName:                input.LegalName,
-		Decision:                 input.Decision,
-		ActorID:                  input.ActorID,
-		DecisionReference:        input.DecisionReference,
-		ReasonCode:               input.ReasonCode,
-		IdempotencyKey:           input.IdempotencyKey,
-		DecidedAt:                input.DecidedAt,
+		EligibilityIndex:        head.EligibilityIndex + 1,
+		EligibilityID:           input.CandidateEligibilityID,
+		DeploymentID:            input.DeploymentID,
+		ClaimActionID:           input.ClaimActionID,
+		GroupID:                 input.GroupID,
+		LegalName:               input.LegalName,
+		Decision:                input.Decision,
+		ActorID:                 input.ActorID,
+		DecisionReference:       input.DecisionReference,
+		ReasonCode:              input.ReasonCode,
+		IdempotencyKey:          input.IdempotencyKey,
+		DecidedAt:               input.DecidedAt,
 		PreviousEligibilityHash: head.EligibilityHash,
-		RegistryKeyID:            input.RegistryKeyID,
+		RegistryKeyID:           input.RegistryKeyID,
 	}
 	unsigned := operatorClaimEligibilityReceipt(decision, input.RegistryScope)
 	decision.EligibilityHash = protocol.Digest(
@@ -361,21 +356,21 @@ func operatorClaimEligibilityReceipt(
 	registryScope string,
 ) protocol.OperatorClaimEligibilityReceipt {
 	return protocol.OperatorClaimEligibilityReceipt{
-		EligibilityIndex:         decision.EligibilityIndex,
-		EligibilityID:            decision.EligibilityID,
-		DeploymentID:             decision.DeploymentID,
-		ClaimActionID:            decision.ClaimActionID,
-		GroupID:                  decision.GroupID,
-		LegalName:                decision.LegalName,
-		Decision:                 decision.Decision,
-		ActorID:                  decision.ActorID,
-		DecisionReference:        decision.DecisionReference,
-		ReasonCode:               decision.ReasonCode,
-		IdempotencyKey:           decision.IdempotencyKey,
-		DecidedAt:                decision.DecidedAt,
+		EligibilityIndex:        decision.EligibilityIndex,
+		EligibilityID:           decision.EligibilityID,
+		DeploymentID:            decision.DeploymentID,
+		ClaimActionID:           decision.ClaimActionID,
+		GroupID:                 decision.GroupID,
+		LegalName:               decision.LegalName,
+		Decision:                decision.Decision,
+		ActorID:                 decision.ActorID,
+		DecisionReference:       decision.DecisionReference,
+		ReasonCode:              decision.ReasonCode,
+		IdempotencyKey:          decision.IdempotencyKey,
+		DecidedAt:               decision.DecidedAt,
 		PreviousEligibilityHash: decision.PreviousEligibilityHash,
-		EligibilityHash:          decision.EligibilityHash,
-		RegistryScope:            registryScope,
-		RegistryKeyID:            decision.RegistryKeyID,
+		EligibilityHash:         decision.EligibilityHash,
+		RegistryScope:           registryScope,
+		RegistryKeyID:           decision.RegistryKeyID,
 	}
 }

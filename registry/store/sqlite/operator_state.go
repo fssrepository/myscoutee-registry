@@ -160,6 +160,11 @@ func operatorNetworkStateAtTx(
 	return state, err
 }
 
+// A token redemption either copies a claim for review or links an existing deployment.
+func redemptionCreatesClaim(event store.OperatorAuditEvent) bool {
+	return event.ClaimState == protocol.OperatorClaimStatePendingReview && event.OperatorName != "" && event.LinkID == ""
+}
+
 func applyOperatorNetworkEvent(
 	state *operatorNetworkStateRow,
 	event store.OperatorAuditEvent,
@@ -186,10 +191,7 @@ func applyOperatorNetworkEvent(
 	case protocol.OperatorActionWithdrawClaim:
 		withdrawOperatorNetworkState(state, event)
 	case protocol.OperatorActionRedeemClientToken:
-		if !state.Claimed &&
-			event.ClaimState == protocol.OperatorClaimStatePendingReview &&
-			event.OperatorName != "" &&
-			event.LinkID == "" {
+		if !state.Claimed && redemptionCreatesClaim(event) {
 			state.Claimed = true
 			state.ClaimState = event.ClaimState
 			state.ClaimStateAuditIndex = event.AuditIndex

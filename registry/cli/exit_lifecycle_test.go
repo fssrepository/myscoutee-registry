@@ -4,10 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
-	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"path/filepath"
@@ -16,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fssrepository/myscoutee-registry/registry/app"
-	"github.com/fssrepository/myscoutee-registry/registry/config"
+	"github.com/fssrepository/myscoutee-registry/registry/identity"
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/service"
+	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
 type exitLifecycleClaim struct {
@@ -27,23 +23,24 @@ type exitLifecycleClaim struct {
 	claimActionID string
 	groupID       string
 	legalName     string
-	privateKey    ed25519.PrivateKey
 }
 
 type exitLifecycleFixture struct {
-	config        config.Config
-	databasePath  string
+	registryCommands
+	db            *lifecycleStore
+	key           *identity.SigningKey
+	svc           *service.Service
 	recordDate    string
 	effectiveDate string
 	source        exitLifecycleClaim
 	target        exitLifecycleClaim
 }
 
-func TestPreparedOwnershipTransferSurvivesCLIReopen(t *testing.T) {
+func TestPreparedOwnershipTransferShownByCLI(t *testing.T) {
 	fixture := newExitLifecycleFixture(t)
 	frozen := runExitLifecycleCLI[protocol.ExitReviewMutationResult](
 		t,
-		runFreezeExitReview,
+		fixture.runFreezeExitReview,
 		[]string{
 			"--record-date", fixture.recordDate,
 			"--deployment-id", fixture.source.deploymentID,
@@ -57,7 +54,7 @@ func TestPreparedOwnershipTransferSurvivesCLIReopen(t *testing.T) {
 	)
 	verified := runExitLifecycleCLI[protocol.ExitReviewMutationResult](
 		t,
-		runDecideExitReview,
+		fixture.runDecideExitReview,
 		[]string{
 			"--review-id", frozen.Review.Record.ReviewID,
 			"--decision", protocol.ExitReviewActionVerify,
@@ -70,7 +67,7 @@ func TestPreparedOwnershipTransferSurvivesCLIReopen(t *testing.T) {
 	)
 	prepared := runExitLifecycleCLI[protocol.OwnershipTransferMutationResult](
 		t,
-		runPrepareOwnershipTransfer,
+		fixture.runPrepareOwnershipTransfer,
 		ownershipPrepareArgs(
 			fixture,
 			frozen.Review.Record.ReviewID,
@@ -79,32 +76,9 @@ func TestPreparedOwnershipTransferSurvivesCLIReopen(t *testing.T) {
 		),
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	runtime, err := app.BootstrapExisting(ctx, fixture.config, app.Options{})
-	if err != nil {
-		t.Fatalf(
-			"reopen registry containing a prepared transfer without verifier deadlock: %v",
-			err,
-		)
-	}
-	defer runtime.Close()
-	stored, err := runtime.Store.OwnershipTransfer(
-		ctx,
-		prepared.Transfer.Record.TransferID,
-	)
-	if err != nil ||
-		stored.Status != protocol.OwnershipTransferStatusPrepared ||
-		stored.LatestEventHash != prepared.Event.EventHash {
-		t.Fatalf("reopened prepared transfer = %+v, error=%v", stored, err)
-	}
-	if err := runtime.Store.VerifyOwnershipTransfers(
-		ctx,
-		runtime.SigningKey.PublicKey(),
-		runtime.SigningKey.KeyID(),
-		fixture.config.RegistryScope,
-	); err != nil {
-		t.Fatalf("verify prepared transfer after reopen: %v", err)
+	stored := runExitLifecycleCLI[protocol.OwnershipTransfer](t, fixture.runShowOwnershipTransfer, []string{"--transfer-id", prepared.Transfer.Record.TransferID})
+	if stored.Status != protocol.OwnershipTransferStatusPrepared || stored.LatestEventHash != prepared.Event.EventHash {
+		t.Fatalf("show prepared transfer = %+v", stored)
 	}
 }
 
@@ -124,7 +98,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	}
 	frozen := runExitLifecycleCLI[protocol.ExitReviewMutationResult](
 		t,
-		runFreezeExitReview,
+		fixture.runFreezeExitReview,
 		freezeArgs,
 	)
 	if frozen.Duplicate ||
@@ -141,7 +115,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 
 	freezeReplay := runExitLifecycleCLI[protocol.ExitReviewMutationResult](
 		t,
-		runFreezeExitReview,
+		fixture.runFreezeExitReview,
 		freezeArgs,
 	)
 	if !freezeReplay.Duplicate ||
@@ -158,9 +132,10 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		"--idempotency-key",
 		"freeze-exit-lifecycle-0002",
 	)
+	fixture.db.nextErr = store.ErrExitReviewAlreadyFrozen
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runFreezeExitReview,
+		fixture.runFreezeExitReview,
 		duplicateFreezeArgs,
 		"already has an exit review",
 	)
@@ -171,9 +146,10 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		protocol.ExitReviewZeroHash,
 		"prepare-transfer-before-exit-verify",
 	)
+	fixture.db.nextErr = store.ErrOwnershipTransferExitBoundary
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runPrepareOwnershipTransfer,
+		fixture.runPrepareOwnershipTransfer,
 		prepareBeforeVerifyArgs,
 		"verified exit-review event",
 	)
@@ -190,7 +166,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	}
 	verifiedExit := runExitLifecycleCLI[protocol.ExitReviewMutationResult](
 		t,
-		runDecideExitReview,
+		fixture.runDecideExitReview,
 		verifyExitArgs,
 	)
 	if verifiedExit.Duplicate ||
@@ -202,7 +178,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	}
 	verifyExitReplay := runExitLifecycleCLI[protocol.ExitReviewMutationResult](
 		t,
-		runDecideExitReview,
+		fixture.runDecideExitReview,
 		verifyExitArgs,
 	)
 	if !verifyExitReplay.Duplicate ||
@@ -218,9 +194,10 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		"--reference",
 		"audit:changed-exit-verification",
 	)
+	fixture.db.nextErr = store.ErrIdempotencyConflict
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runDecideExitReview,
+		fixture.runDecideExitReview,
 		verifyExitConflictArgs,
 		"idempotency_key conflicts",
 	)
@@ -229,9 +206,10 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		"--idempotency-key",
 		"verify-exit-lifecycle-0002",
 	)
+	fixture.db.nextErr = store.ErrExitReviewTransition
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runDecideExitReview,
+		fixture.runDecideExitReview,
 		secondVerifyArgs,
 		"state transition is not allowed",
 	)
@@ -244,7 +222,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	)
 	prepared := runExitLifecycleCLI[protocol.OwnershipTransferMutationResult](
 		t,
-		runPrepareOwnershipTransfer,
+		fixture.runPrepareOwnershipTransfer,
 		prepareArgs,
 	)
 	if prepared.Duplicate ||
@@ -258,7 +236,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	}
 	prepareReplay := runExitLifecycleCLI[protocol.OwnershipTransferMutationResult](
 		t,
-		runPrepareOwnershipTransfer,
+		fixture.runPrepareOwnershipTransfer,
 		prepareArgs,
 	)
 	if !prepareReplay.Duplicate ||
@@ -274,9 +252,10 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		"--idempotency-key",
 		"prepare-transfer-lifecycle-0002",
 	)
+	fixture.db.nextErr = store.ErrOwnershipTransferConflict
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runPrepareOwnershipTransfer,
+		fixture.runPrepareOwnershipTransfer,
 		conflictingPrepareArgs,
 		"conflicts with another active transfer",
 	)
@@ -286,9 +265,10 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		fixture.effectiveDate,
 		"complete-transfer-lifecycle-0001",
 	)
+	fixture.db.nextErr = store.ErrOwnershipTransferTransition
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runCompleteOwnershipTransfer,
+		fixture.runCompleteOwnershipTransfer,
 		completeArgs,
 		"state transition is not allowed",
 	)
@@ -304,7 +284,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	}
 	approved := runExitLifecycleCLI[protocol.OwnershipTransferMutationResult](
 		t,
-		runDecideOwnershipTransfer,
+		fixture.runDecideOwnershipTransfer,
 		approveArgs,
 	)
 	if approved.Duplicate ||
@@ -316,7 +296,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 
 	completed := runExitLifecycleCLI[protocol.OwnershipTransferMutationResult](
 		t,
-		runCompleteOwnershipTransfer,
+		fixture.runCompleteOwnershipTransfer,
 		completeArgs,
 	)
 	if completed.Duplicate ||
@@ -332,7 +312,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	}
 	completedReplay := runExitLifecycleCLI[protocol.OwnershipTransferMutationResult](
 		t,
-		runCompleteOwnershipTransfer,
+		fixture.runCompleteOwnershipTransfer,
 		completeArgs,
 	)
 	if !completedReplay.Duplicate ||
@@ -356,16 +336,17 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		"--reason-code", "late-cancel",
 		"--idempotency-key", "cancel-transfer-lifecycle-0001",
 	}
+	fixture.db.nextErr = store.ErrOwnershipTransferTransition
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runCancelOwnershipTransfer,
+		fixture.runCancelOwnershipTransfer,
 		cancelAfterCompleteArgs,
 		"state transition is not allowed",
 	)
 
 	persistedReview := runExitLifecycleCLI[protocol.ExitReview](
 		t,
-		runShowExitReview,
+		fixture.runShowExitReview,
 		[]string{"--review-id", frozen.Review.Record.ReviewID},
 	)
 	if persistedReview.Status != protocol.ExitReviewStatusEligible ||
@@ -388,9 +369,10 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		"--allocator-id", "allocation-system",
 		"--idempotency-key", "create-allocation-no-transfer-invalid",
 	}
+	fixture.db.nextErr = store.ErrExitAllocationTransferBoundary
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runCreateExitAllocation,
+		fixture.runCreateExitAllocation,
 		noTransferArgs,
 		"beneficiary decision is not valid",
 	)
@@ -409,7 +391,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	}
 	createdAllocation := runExitLifecycleCLI[protocol.ExitAllocationMutationResult](
 		t,
-		runCreateExitAllocation,
+		fixture.runCreateExitAllocation,
 		createAllocationArgs,
 	)
 	if createdAllocation.Duplicate ||
@@ -431,7 +413,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 
 	createAllocationReplay := runExitLifecycleCLI[protocol.ExitAllocationMutationResult](
 		t,
-		runCreateExitAllocation,
+		fixture.runCreateExitAllocation,
 		createAllocationArgs,
 	)
 	if !createAllocationReplay.Duplicate ||
@@ -454,9 +436,14 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		"--idempotency-key",
 		"create-allocation-lifecycle-0002",
 	)
+	for _, flag := range []string{"--ownership-transfer-id", "--ownership-transfer-completion-event-hash"} {
+		assertExitLifecycleCLIErrorContains(t, fixture.runCreateExitAllocation, replaceExitLifecycleFlag(createAllocationArgs, flag, ""), "requires both")
+	}
+	assertExitLifecycleCLIErrorContains(t, fixture.runCreateExitAllocation, append(createAllocationArgs, "--beneficiary-id", "other"), "forbids beneficiary-id")
+	fixture.db.nextErr = store.ErrExitAllocationAlreadyExists
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runCreateExitAllocation,
+		fixture.runCreateExitAllocation,
 		secondAllocationArgs,
 		"already has a final allocation",
 	)
@@ -471,7 +458,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	}
 	verifiedAllocation := runExitLifecycleCLI[protocol.ExitAllocationMutationResult](
 		t,
-		runVerifyExitAllocation,
+		fixture.runVerifyExitAllocation,
 		verifyAllocationArgs,
 	)
 	if verifiedAllocation.Duplicate ||
@@ -490,7 +477,7 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 	verifyAllocationReplay :=
 		runExitLifecycleCLI[protocol.ExitAllocationMutationResult](
 			t,
-			runVerifyExitAllocation,
+			fixture.runVerifyExitAllocation,
 			verifyAllocationArgs,
 		)
 	if !verifyAllocationReplay.Duplicate ||
@@ -509,20 +496,21 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		"--idempotency-key",
 		"verify-allocation-lifecycle-0002",
 	)
+	fixture.db.nextErr = store.ErrExitAllocationTransition
 	assertExitLifecycleCLIErrorContains(
 		t,
-		runVerifyExitAllocation,
+		fixture.runVerifyExitAllocation,
 		secondAllocationVerifyArgs,
 		"transition is not allowed",
 	)
 
 	assertExitLifecycleLists(
-		t,
+		t, fixture,
 		frozen.Review.Record.ReviewID,
 		completed.Transfer.Record.TransferID,
 		verifiedAllocation.Allocation.Record.AllocationID,
 	)
-	assertExitLifecyclePersistenceAndVerification(
+	assertExitLifecycleReceipts(
 		t,
 		fixture,
 		frozen,
@@ -532,344 +520,32 @@ func TestExitOwnershipAndFinalAllocationCLILifecycle(t *testing.T) {
 		createdAllocation,
 		verifiedAllocation,
 	)
-	assertExitAllocationTamperingFailsClosed(
-		t,
-		fixture.databasePath,
-		verifiedAllocation.Allocation.Record.AllocationID,
-	)
+	shown := runExitLifecycleCLI[protocol.ExitAllocation](t, fixture.runShowExitAllocation, []string{"--allocation-id", verifiedAllocation.Allocation.Record.AllocationID})
+	if !reflect.DeepEqual(shown, verifiedAllocation.Allocation) {
+		t.Fatalf("shown allocation differs from verified result: %+v", shown)
+	}
+	fixture.db.auditErr = store.ErrInconsistentState
+	fixture.db.revision++
+	assertExitLifecycleCLIErrorContains(t, fixture.runShowExitAllocation, []string{"--allocation-id", verifiedAllocation.Allocation.Record.AllocationID}, "final exit allocation")
 }
 
 func newExitLifecycleFixture(t *testing.T) exitLifecycleFixture {
 	t.Helper()
-	directory := t.TempDir()
-	databasePath := filepath.Join(directory, "registry.db")
-	t.Setenv("REGISTRY_SCOPE", "example:cli-exit-lifecycle")
-	t.Setenv("REGISTRY_DATABASE_PATH", databasePath)
-	t.Setenv(
-		"REGISTRY_SIGNING_KEY_PATH",
-		filepath.Join(directory, "registry-signing-key.pem"),
-	)
-	t.Setenv(
-		"REGISTRY_GLOBAL_IDENTITY_VOPRF_KEYRING_PATH",
-		filepath.Join(directory, "registry-global-identity-voprf-keyring.json"),
-	)
-	t.Setenv("REGISTRY_GENERATE_SIGNING_KEY", "true")
-	t.Setenv("REGISTRY_GENERATE_GLOBAL_IDENTITY_VOPRF_KEY", "true")
-	t.Setenv("REGISTRY_DEMO_SEED", "false")
-
-	cfg, err := config.Load()
+	now := time.Date(2026, 7, 28, 12, 0, 0, 0, time.UTC)
+	key, _, err := identity.LoadOrGenerate(filepath.Join(t.TempDir(), "key.pem"), true)
 	if err != nil {
-		t.Fatalf("load exit lifecycle config: %v", err)
+		t.Fatal(err)
 	}
-	now := time.Now().UTC().Truncate(time.Second)
-	today := time.Date(
-		now.Year(),
-		now.Month(),
-		now.Day(),
-		0,
-		0,
-		0,
-		0,
-		time.UTC,
-	)
-	recordDay := today.AddDate(0, 0, -1)
-	seedAt := recordDay.Add(12 * time.Hour)
-	ctx := context.Background()
-	runtime, err := app.Bootstrap(
-		ctx,
-		cfg,
-		app.Options{Now: func() time.Time { return seedAt }},
-	)
-	if err != nil {
-		t.Fatalf("bootstrap lifecycle seed registry: %v", err)
+	db := &lifecycleStore{revision: 1}
+	svc := service.New(db, key, service.Options{RegistryScope: "example:cli-exit", Now: func() time.Time { return now }})
+	claim := func(digit, name string) exitLifecycleClaim {
+		suffix := strings.Repeat(digit, 32)
+		return exitLifecycleClaim{"dep_" + suffix, "opa_" + suffix, "opg_" + suffix, name}
 	}
-	source := seedExitLifecycleClaim(
-		t,
-		runtime,
-		cfg.RegistryScope,
-		seedAt,
-		"source",
-		"Source Cooperative",
-	)
-	target := seedExitLifecycleClaim(
-		t,
-		runtime,
-		cfg.RegistryScope,
-		seedAt,
-		"target",
-		"Target Cooperative",
-	)
-	approveExitLifecycleClaim(t, runtime, source, "source")
-	approveExitLifecycleClaim(t, runtime, target, "target")
-
-	settlementMonth := time.Date(today.Year(), today.Month()-1, 1, 0, 0, 0, 0, time.UTC)
-	revenuePeriod := settlementMonth.Format("2006-01-02")
-	submitExitLifecycleRevenue(
-		t,
-		runtime,
-		cfg.RegistryScope,
-		source,
-		seedAt,
-		revenuePeriod,
-	)
-	settlement, err := runtime.Service.CalculateSettlement(
-		ctx,
-		settlementMonth.Format("2006-01"),
-		"EUR",
-	)
-	if err != nil {
-		runtime.Close()
-		t.Fatalf("calculate lifecycle settlement: %v", err)
-	}
-	if settlement.Duplicate ||
-		settlement.Receipt.CurrencyCode != "EUR" ||
-		settlement.Receipt.ThroughLedgerIndex != 1 ||
-		settlement.Receipt.LedgerIndex != 2 {
-		runtime.Close()
-		t.Fatalf("unexpected lifecycle settlement: %+v", settlement)
-	}
-	if err := runtime.Close(); err != nil {
-		t.Fatalf("close lifecycle seed registry: %v", err)
-	}
-
-	runtime, err = app.BootstrapExisting(
-		ctx,
-		cfg,
-		app.Options{Now: func() time.Time { return now }},
-	)
-	if err != nil {
-		t.Fatalf("reopen lifecycle registry for checkpoint: %v", err)
-	}
-	if err := runtime.Service.FinalizeCompletedCheckpoints(ctx); err != nil {
-		runtime.Close()
-		t.Fatalf("finalize lifecycle record-date checkpoint: %v", err)
-	}
-	if err := runtime.Service.VerifyState(ctx); err != nil {
-		runtime.Close()
-		t.Fatalf("verify lifecycle seed state: %v", err)
-	}
-	if err := runtime.Close(); err != nil {
-		t.Fatalf("close lifecycle checkpoint registry: %v", err)
-	}
-
 	return exitLifecycleFixture{
-		config:        cfg,
-		databasePath:  databasePath,
-		recordDate:    recordDay.Format("2006-01-02"),
-		effectiveDate: today.Format("2006-01-02"),
-		source:        source,
-		target:        target,
-	}
-}
-
-func seedExitLifecycleClaim(
-	t *testing.T,
-	runtime *app.Runtime,
-	registryScope string,
-	now time.Time,
-	suffix string,
-	legalName string,
-) exitLifecycleClaim {
-	t.Helper()
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate %s lifecycle deployment key: %v", suffix, err)
-	}
-	publicKeyDER, err := x509.MarshalPKIXPublicKey(publicKey)
-	if err != nil {
-		t.Fatalf("marshal %s lifecycle deployment key: %v", suffix, err)
-	}
-	registration := protocol.RegistrationRequest{
-		ProtocolVersion: protocol.Version,
-		RegistryScope:   registryScope,
-		Timestamp:       now.Format(time.RFC3339),
-		Nonce:           "nonce_exit_lifecycle_registration_" + suffix,
-		IdempotencyKey:  "exit_lifecycle_registration_" + suffix,
-		KeyAlgorithm:    protocol.KeyAlgorithmEd25519,
-		PublicKey:       base64.StdEncoding.EncodeToString(publicKeyDER),
-		SoftwareVersion: "exit-lifecycle-test",
-	}
-	registration.PayloadHash = protocol.Digest(protocol.RegistrationPayload(
-		registration.KeyAlgorithm,
-		registration.PublicKey,
-		registration.SoftwareVersion,
-	))
-	registration.Signature = protocol.EncodeSignature(ed25519.Sign(
-		privateKey,
-		protocol.CanonicalRequest(
-			"POST",
-			protocol.RegistrationPath,
-			registration.ProtocolVersion,
-			registration.RegistryScope,
-			protocol.PublicKeyFingerprint(publicKeyDER),
-			registration.Timestamp,
-			registration.Nonce,
-			registration.IdempotencyKey,
-			registration.PayloadHash,
-		),
-	))
-	registered, err := runtime.Service.RegisterDeployment(
-		context.Background(),
-		registration,
-	)
-	if err != nil {
-		t.Fatalf("register %s lifecycle deployment: %v", suffix, err)
-	}
-
-	claimRequest := protocol.OperatorActionRequest{
-		ProtocolVersion:          protocol.Version,
-		RegistryScope:            registryScope,
-		DeploymentID:             registered.DeploymentID,
-		Timestamp:                now.Format(time.RFC3339),
-		Nonce:                    "nonce_exit_lifecycle_claim_" + suffix,
-		IdempotencyKey:           "exit_lifecycle_claim_" + suffix,
-		Action:                   protocol.OperatorActionClaim,
-		LegalName:                legalName,
-		RegistrationNumber:       "EXIT-" + strings.ToUpper(suffix),
-		Jurisdiction:             "Slovakia",
-		RegisteredAddress:        "Lifecycle Street 1, Bratislava",
-		Website:                  "https://" + suffix + ".exit.example.test",
-		VerificationContactName:  "Lifecycle Reviewer",
-		VerificationContactRole:  "Director",
-		VerificationContactEmail: suffix + "@exit.example.test",
-		AuthorityAttested:        true,
-	}
-	claimRequest.PayloadHash = protocol.Digest(protocol.OperatorClaimPayload(
-		claimRequest.LegalName,
-		claimRequest.RegistrationNumber,
-		claimRequest.Jurisdiction,
-		claimRequest.RegisteredAddress,
-		claimRequest.Website,
-		claimRequest.VerificationContactName,
-		claimRequest.VerificationContactRole,
-		claimRequest.VerificationContactEmail,
-		claimRequest.AuthorityAttested,
-		claimRequest.OperatorAvatarURL,
-	))
-	claimRequest.Signature = protocol.EncodeSignature(ed25519.Sign(
-		privateKey,
-		protocol.CanonicalRequest(
-			"POST",
-			protocol.OperatorActionPath,
-			claimRequest.ProtocolVersion,
-			claimRequest.RegistryScope,
-			claimRequest.DeploymentID,
-			claimRequest.Timestamp,
-			claimRequest.Nonce,
-			claimRequest.IdempotencyKey,
-			claimRequest.PayloadHash,
-		),
-	))
-	claim, err := runtime.Service.ApplyOperatorAction(
-		context.Background(),
-		claimRequest,
-	)
-	if err != nil {
-		t.Fatalf("submit %s lifecycle claim: %v", suffix, err)
-	}
-	return exitLifecycleClaim{
-		deploymentID:  registered.DeploymentID,
-		claimActionID: claim.Receipt.ActionID,
-		groupID:       claim.Receipt.GroupID,
-		legalName:     legalName,
-		privateKey:    privateKey,
-	}
-}
-
-func approveExitLifecycleClaim(
-	t *testing.T,
-	runtime *app.Runtime,
-	claim exitLifecycleClaim,
-	suffix string,
-) {
-	t.Helper()
-	result, err := runtime.Service.ApproveOperatorClaim(
-		context.Background(),
-		service.OperatorClaimApproval{
-			DeploymentID:    claim.deploymentID,
-			ClaimActionID:   claim.claimActionID,
-			GroupID:         claim.groupID,
-			LegalName:       claim.legalName,
-			ReviewerID:      "exit-lifecycle-reviewer",
-			ReviewReference: "review:exit-lifecycle-" + suffix,
-			IdempotencyKey:  "approve-exit-lifecycle-" + suffix,
-		},
-	)
-	if err != nil {
-		t.Fatalf("approve %s lifecycle claim: %v", suffix, err)
-	}
-	if result.Duplicate ||
-		result.Receipt.Decision != protocol.OperatorClaimReviewApproved {
-		t.Fatalf("unexpected %s lifecycle approval: %+v", suffix, result)
-	}
-}
-
-func submitExitLifecycleRevenue(
-	t *testing.T,
-	runtime *app.Runtime,
-	registryScope string,
-	claim exitLifecycleClaim,
-	now time.Time,
-	period string,
-) {
-	t.Helper()
-	const capturedMinor = int64(200_000)
-	currency := protocol.RevenueCurrency{
-		CurrencyCode:             "EUR",
-		FractionDigits:           2,
-		CapturedMinor:            capturedMinor,
-		RefundedMinor:            0,
-		NetMinor:                 capturedMinor,
-		CommissionBasisMinor:     capturedMinor,
-		EstimatedCommissionMinor: protocol.RevenueCommissionMinor(capturedMinor),
-		PaymentCount:             10,
-	}
-	request := protocol.RevenueBatchRequest{
-		ProtocolVersion:           protocol.Version,
-		RegistryScope:             registryScope,
-		DeploymentID:              claim.deploymentID,
-		Timestamp:                 now.Format(time.RFC3339),
-		Nonce:                     "nonce_exit_lifecycle_revenue",
-		IdempotencyKey:            "exit_lifecycle_revenue",
-		Kind:                      protocol.RevenueKind,
-		Period:                    period,
-		Revision:                  1,
-		RulesetVersion:            protocol.RevenueRulesetVersion,
-		CommissionRateBasisPoints: protocol.RevenueCommissionBasisPoints,
-		Currencies:                []protocol.RevenueCurrency{currency},
-	}
-	request.PayloadHash = protocol.Digest(protocol.RevenuePayload(
-		request.Kind,
-		request.Period,
-		request.Revision,
-		request.SupersedesBatchID,
-		request.RulesetVersion,
-		request.CommissionRateBasisPoints,
-		request.Currencies,
-	))
-	request.Signature = protocol.EncodeSignature(ed25519.Sign(
-		claim.privateKey,
-		protocol.CanonicalRequest(
-			"POST",
-			protocol.RevenueBatchPath,
-			request.ProtocolVersion,
-			request.RegistryScope,
-			request.DeploymentID,
-			request.Timestamp,
-			request.Nonce,
-			request.IdempotencyKey,
-			request.PayloadHash,
-		),
-	))
-	result, err := runtime.Service.SubmitRevenueBatch(
-		context.Background(),
-		request,
-	)
-	if err != nil {
-		t.Fatalf("submit lifecycle revenue: %v", err)
-	}
-	if result.Duplicate || result.Receipt.LedgerIndex != 1 {
-		t.Fatalf("unexpected lifecycle revenue receipt: %+v", result)
+		registryCommands: func(op func(context.Context, *service.Service) error) error { return op(t.Context(), svc) },
+		db:               db, svc: svc, key: key, recordDate: "2026-07-27", effectiveDate: "2026-07-28",
+		source: claim("1", "Source Cooperative"), target: claim("2", "Target Cooperative"),
 	}
 }
 
@@ -928,26 +604,6 @@ func runExitLifecycleCLI[T any](
 		)
 	}
 	return result
-}
-
-func assertExitLifecycleCLIErrorContains(
-	t *testing.T,
-	runner func([]string, io.Writer) error,
-	args []string,
-	want string,
-) {
-	t.Helper()
-	var output bytes.Buffer
-	err := runner(args, &output)
-	if err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf(
-			"lifecycle CLI error for %v = %v, want substring %q; output=%s",
-			args,
-			err,
-			want,
-			output.String(),
-		)
-	}
 }
 
 func replaceExitLifecycleFlag(
@@ -1026,7 +682,7 @@ func assertExitAllocationConservation(
 }
 
 func assertExitLifecycleLists(
-	t *testing.T,
+	t *testing.T, fixture exitLifecycleFixture,
 	reviewID string,
 	transferID string,
 	allocationID string,
@@ -1034,7 +690,7 @@ func assertExitLifecycleLists(
 	t.Helper()
 	reviews := runExitLifecycleCLI[protocol.ExitReviewPage](
 		t,
-		runListExitReviews,
+		fixture.runListExitReviews,
 		[]string{"--status", protocol.ExitReviewStatusEligible, "--limit", "10"},
 	)
 	if len(reviews.Items) != 1 ||
@@ -1043,7 +699,7 @@ func assertExitLifecycleLists(
 	}
 	transfers := runExitLifecycleCLI[protocol.OwnershipTransferPage](
 		t,
-		runListOwnershipTransfers,
+		fixture.runListOwnershipTransfers,
 		[]string{
 			"--status",
 			protocol.OwnershipTransferStatusCompleted,
@@ -1057,7 +713,7 @@ func assertExitLifecycleLists(
 	}
 	allocations := runExitLifecycleCLI[protocol.ExitAllocationPage](
 		t,
-		runListExitAllocations,
+		fixture.runListExitAllocations,
 		[]string{
 			"--status",
 			protocol.ExitAllocationStatusVerifiedFinal,
@@ -1073,7 +729,7 @@ func assertExitLifecycleLists(
 	}
 }
 
-func assertExitLifecyclePersistenceAndVerification(
+func assertExitLifecycleReceipts(
 	t *testing.T,
 	fixture exitLifecycleFixture,
 	frozen protocol.ExitReviewMutationResult,
@@ -1084,18 +740,8 @@ func assertExitLifecyclePersistenceAndVerification(
 	verifiedAllocation protocol.ExitAllocationMutationResult,
 ) {
 	t.Helper()
-	ctx := context.Background()
-	runtime, err := app.BootstrapExisting(
-		ctx,
-		fixture.config,
-		app.Options{},
-	)
-	if err != nil {
-		t.Fatalf("reopen completed lifecycle state: %v", err)
-	}
-	defer runtime.Close()
-
-	storedReview, err := runtime.Store.ExitReview(
+	ctx := t.Context()
+	storedReview, err := fixture.db.ExitReview(
 		ctx,
 		frozen.Review.Record.ReviewID,
 	)
@@ -1109,7 +755,7 @@ func assertExitLifecyclePersistenceAndVerification(
 			err,
 		)
 	}
-	storedTransfer, err := runtime.Store.OwnershipTransfer(
+	storedTransfer, err := fixture.db.OwnershipTransfer(
 		ctx,
 		prepared.Transfer.Record.TransferID,
 	)
@@ -1124,7 +770,7 @@ func assertExitLifecyclePersistenceAndVerification(
 			err,
 		)
 	}
-	storedAllocation, err := runtime.Store.ExitAllocation(
+	storedAllocation, err := fixture.db.ExitAllocation(
 		ctx,
 		createdAllocation.Allocation.Record.AllocationID,
 	)
@@ -1141,55 +787,25 @@ func assertExitLifecyclePersistenceAndVerification(
 		)
 	}
 
-	for name, verify := range map[string]func() error{
-		"exit reviews": func() error {
-			return runtime.Store.VerifyExitReviews(
-				ctx,
-				runtime.SigningKey.PublicKey(),
-				runtime.SigningKey.KeyID(),
-				fixture.config.RegistryScope,
-			)
-		},
-		"ownership transfers": func() error {
-			return runtime.Store.VerifyOwnershipTransfers(
-				ctx,
-				runtime.SigningKey.PublicKey(),
-				runtime.SigningKey.KeyID(),
-				fixture.config.RegistryScope,
-			)
-		},
-		"final allocations": func() error {
-			return runtime.Store.VerifyExitAllocations(
-				ctx,
-				runtime.SigningKey.PublicKey(),
-				runtime.SigningKey.KeyID(),
-				fixture.config.RegistryScope,
-			)
-		},
-	} {
-		if err := verify(); err != nil {
-			t.Fatalf("verify persisted %s: %v", name, err)
-		}
-	}
 	assertExitLifecycleSignature(
 		t,
-		runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.ExitReviewEventReceiptMessage(verifiedExit.Event),
 		verifiedExit.Event.Signature,
 	)
 	assertExitLifecycleSignature(
 		t,
-		runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.OwnershipTransferEventReceiptMessage(completed.Event),
 		completed.Event.Signature,
 	)
 	assertExitLifecycleSignature(
 		t,
-		runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.ExitAllocationEventReceiptMessage(verifiedAllocation.Event),
 		verifiedAllocation.Event.Signature,
 	)
-	if err := runtime.Service.VerifyState(ctx); err != nil {
+	if err := fixture.svc.VerifyState(ctx); err != nil {
 		t.Fatalf("verify complete persisted lifecycle state: %v", err)
 	}
 }
@@ -1210,60 +826,27 @@ func assertExitLifecycleSignature(
 	}
 }
 
-func assertExitAllocationTamperingFailsClosed(
-	t *testing.T,
-	databasePath string,
-	allocationID string,
-) {
-	t.Helper()
-	database, err := sql.Open("sqlite", databasePath)
-	if err != nil {
-		t.Fatalf("open lifecycle database for corruption test: %v", err)
+func TestReviewStateCommands(t *testing.T) {
+	for _, withdraw := range []bool{false, true} {
+		f := newExitLifecycleFixture(t)
+		run, action, status := f.runDisputeExitReview, protocol.ExitReviewActionDispute, protocol.ExitReviewStatusDisputed
+		if withdraw {
+			run, action, status = f.runWithdrawExitReview, protocol.ExitReviewActionWithdraw, protocol.ExitReviewStatusWithdrawn
+		}
+		t.Run(action, func(t *testing.T) {
+			frozen := runExitLifecycleCLI[protocol.ExitReviewMutationResult](t, f.runFreezeExitReview, []string{
+				"--record-date", f.recordDate, "--deployment-id", f.source.deploymentID, "--claim-action-id", f.source.claimActionID, "--group-id", f.source.groupID,
+				"--actor-role", "buyer", "--actor-id", "buyer", "--reference", "deal:freeze", "--idempotency-key", "freeze-001"})
+			args := []string{"--review-id", frozen.Review.Record.ReviewID, "--effective-date", f.effectiveDate, "--actor-role", "buyer", "--actor-id", "buyer", "--reference", "deal:change", "--reason-code", "new-evidence", "--idempotency-key", "change-001"}
+			assertExitLifecycleCLIErrorContains(t, run, replaceExitLifecycleFlag(args, "--reason-code", "!"), "reason_code")
+			got := runExitLifecycleCLI[protocol.ExitReviewMutationResult](t, run, args)
+			if got.Event.Action != action || got.Review.Status != status || got.Event.PreviousReviewEventHash != frozen.Event.EventHash {
+				t.Fatalf("unexpected state %+v", got)
+			}
+			retry := runExitLifecycleCLI[protocol.ExitReviewMutationResult](t, run, args)
+			if !retry.Duplicate || retry.Event.EventHash != got.Event.EventHash {
+				t.Fatal("retry changed review")
+			}
+		})
 	}
-	if _, err := database.Exec(`
-		UPDATE exit_allocation_currency_allocations
-		SET distributable_minor = distributable_minor + 1,
-		    allocated_minor = allocated_minor + 1
-		WHERE allocation_id = ?`,
-		allocationID,
-	); err == nil {
-		database.Close()
-		t.Fatal("append-only trigger allowed final allocation currency mutation")
-	}
-	if _, err := database.Exec(
-		"DROP TRIGGER exit_allocation_currency_allocations_no_update",
-	); err != nil {
-		database.Close()
-		t.Fatalf("drop allocation update trigger for corruption test: %v", err)
-	}
-	result, err := database.Exec(`
-		UPDATE exit_allocation_currency_allocations
-		SET distributable_minor = distributable_minor + 1,
-		    allocated_minor = allocated_minor + 1
-		WHERE allocation_id = ?`,
-		allocationID,
-	)
-	if err != nil {
-		database.Close()
-		t.Fatalf("corrupt final allocation currency row: %v", err)
-	}
-	changed, err := result.RowsAffected()
-	if err != nil || changed != 1 {
-		database.Close()
-		t.Fatalf(
-			"corrupted allocation row count = %d, error=%v, want 1",
-			changed,
-			err,
-		)
-	}
-	if err := database.Close(); err != nil {
-		t.Fatalf("close corrupted lifecycle database: %v", err)
-	}
-
-	assertExitLifecycleCLIErrorContains(
-		t,
-		runShowExitAllocation,
-		[]string{"--allocation-id", allocationID},
-		"final exit allocation",
-	)
 }

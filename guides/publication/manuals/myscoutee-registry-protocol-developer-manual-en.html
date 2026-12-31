@@ -1468,13 +1468,13 @@ for each attempt:
     <h2 id="testing-go">10.3 Repository gates</h2>
     <pre><code>go test ./...
 go test -race ./...
-go test -tags=e2e -count=1 -v ./e2e
+node --test ../myscoutee/tests/e2e/functional/services/registry*.test.mjs
 go vet ./...
-go build -trimpath -o /tmp/myscoutee-registry ./cmd/registry
+go build -trimpath -o /tmp/myscoutee-registry .
 docker build -t myscoutee-registry:qualification .
 ./tests/integration/qualify-java-rails.sh</code></pre>
     <p>
-      The tagged process suite exercises a real loopback registry with
+      The MyScoutee Node.js process suite exercises a real loopback registry with
       disposable SQLite and Ed25519 keys, including two simultaneous registries
       with distinct scopes and identities. The cross-language qualification
       runner exercises Java-generated signed QMAU, revenue, claim, and settlement

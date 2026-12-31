@@ -10,7 +10,7 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 )
 
-func runListRegistryCases(args []string, stdout io.Writer) error {
+func (run reviewCommands) runListRegistryCases(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("list-registry-cases", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	status := flags.String("status", "OPEN", "OPEN, CLEARED, or an empty value")
@@ -35,9 +35,9 @@ func runListRegistryCases(args []string, stdout io.Writer) error {
 	if err != nil || help {
 		return err
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		page, err := registryService.RegistryCases(
 			ctx,
@@ -52,7 +52,7 @@ func runListRegistryCases(args []string, stdout io.Writer) error {
 	})
 }
 
-func runShowRegistryCase(args []string, stdout io.Writer) error {
+func (run reviewCommands) runShowRegistryCase(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("show-registry-case", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	caseID := flags.String("case-id", "", "exact registry case ID")
@@ -71,9 +71,9 @@ func runShowRegistryCase(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("show-registry-case requires --case-id")
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		item, err := registryService.RegistryCase(ctx, *caseID)
 		if err != nil {
@@ -83,7 +83,7 @@ func runShowRegistryCase(args []string, stdout io.Writer) error {
 	})
 }
 
-func runFlagRegistryCase(args []string, stdout io.Writer) error {
+func (run reviewCommands) runFlagRegistryCase(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("flag-registry-case", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	subjectType := flags.String(
@@ -147,9 +147,9 @@ func runFlagRegistryCase(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("flag-registry-case requires every documented non-optional argument")
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		result, err := registryService.FlagRegistryCase(
 			ctx,
@@ -171,7 +171,7 @@ func runFlagRegistryCase(args []string, stdout io.Writer) error {
 	})
 }
 
-func runClearRegistryCase(args []string, stdout io.Writer) error {
+func (run reviewCommands) runClearRegistryCase(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("clear-registry-case", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	caseID := flags.String("case-id", "", "exact open registry case ID")
@@ -217,9 +217,9 @@ func runClearRegistryCase(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("clear-registry-case requires every documented non-optional argument")
 	}
-	return withRegistryService(func(
+	return run(func(
 		ctx context.Context,
-		registryService *service.Service,
+		registryService reviewService,
 	) error {
 		result, err := registryService.ClearRegistryCase(
 			ctx,

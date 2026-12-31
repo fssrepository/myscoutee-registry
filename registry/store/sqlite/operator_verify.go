@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/x509"
 	"fmt"
 	"time"
 
@@ -17,6 +16,14 @@ type verifiedOperatorAction struct {
 	publicKey ed25519.PublicKey
 }
 
+// Keep the verified SQL order for replay and the action index for nonce
+// and review lookups. Each projection uses the same private submissions.
+type verifiedOperatorHistory struct {
+	ordered     []store.OperatorAuditEvent
+	byID        map[string]verifiedOperatorAction
+	submissions map[string]store.OperatorClaimSubmission
+}
+
 func (sqliteStore *Store) VerifyOperatorNetwork(
 	ctx context.Context,
 	registryPublicKey []byte,
@@ -26,7 +33,7 @@ func (sqliteStore *Store) VerifyOperatorNetwork(
 	if len(registryPublicKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: invalid registry public key", store.ErrInconsistentState)
 	}
-	actions, err := sqliteStore.verifyOperatorAuditEvents(
+	history, err := sqliteStore.verifyOperatorAuditEvents(
 		ctx,
 		ed25519.PublicKey(registryPublicKey),
 		registryKeyID,
@@ -35,22 +42,13 @@ func (sqliteStore *Store) VerifyOperatorNetwork(
 	if err != nil {
 		return err
 	}
-	if err := sqliteStore.verifyOperatorActionNonces(ctx, actions, registryScope); err != nil {
+	if err := sqliteStore.verifyOperatorActionNonces(ctx, history.byID, registryScope); err != nil {
 		return err
 	}
-	if err := sqliteStore.verifyOperatorNetworkStateRows(ctx, actions); err != nil {
+	if err := sqliteStore.verifyOperatorNetworkStateRows(ctx, history.ordered); err != nil {
 		return err
 	}
-	if err := sqliteStore.verifyOperatorClaimReviews(
-		ctx,
-		actions,
-		registryPublicKey,
-		registryKeyID,
-		registryScope,
-	); err != nil {
-		return err
-	}
-	return nil
+	return sqliteStore.verifyOperatorClaimReviews(ctx, history, registryPublicKey, registryKeyID, registryScope)
 }
 
 func (sqliteStore *Store) verifyOperatorAuditEvents(
@@ -58,31 +56,11 @@ func (sqliteStore *Store) verifyOperatorAuditEvents(
 	registryPublicKey ed25519.PublicKey,
 	registryKeyID string,
 	registryScope string,
-) (map[string]verifiedOperatorAction, error) {
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		operatorAuditSelect+" ORDER BY audit_index",
-	)
+) (*verifiedOperatorHistory, error) {
+	records, err := readAuditRows(ctx, sqliteStore.db, "operator audit chain", operatorAuditSelect+" ORDER BY audit_index", scanOperatorAuditEvent)
 	if err != nil {
-		return nil, inconsistent("read operator audit chain", err)
+		return nil, err
 	}
-	records := make([]store.OperatorAuditEvent, 0)
-	for rows.Next() {
-		event, err := scanOperatorAuditEvent(rows)
-		if err != nil {
-			rows.Close()
-			return nil, inconsistent("scan operator audit chain", err)
-		}
-		records = append(records, event)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, inconsistent("iterate operator audit chain", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent("close operator audit chain", err)
-	}
-
 	deploymentKeys, err := sqliteStore.operatorDeploymentKeys(ctx)
 	if err != nil {
 		return nil, err
@@ -187,25 +165,7 @@ func (sqliteStore *Store) verifyOperatorAuditEvents(
 				event.ActionID,
 			)
 		}
-		expectedAuditHash := protocol.Digest(protocol.OperatorAuditMessage(
-			event.AuditIndex,
-			event.ActionID,
-			event.DeploymentID,
-			event.SubjectDeploymentID,
-			event.RelatedDeploymentID,
-			event.Action,
-			event.PayloadHash,
-			event.AcceptedAt,
-			event.ClaimState,
-			event.GroupID,
-			event.LinkID,
-			event.TokenID,
-			event.ClientTokenHash,
-			event.SourceClaimActionID,
-			event.SourcePrivateRecordHash,
-			event.TokenExpiresAt,
-			event.PreviousAuditHash,
-		))
+		expectedAuditHash := operatorAuditHash(event)
 		if event.AuditHash != expectedAuditHash {
 			return nil, inconsistentMessage(
 				"operator action %s audit hash verification failed",
@@ -246,7 +206,7 @@ func (sqliteStore *Store) verifyOperatorAuditEvents(
 			)
 		}
 	}
-	return verified, nil
+	return &verifiedOperatorHistory{ordered: records, byID: verified, submissions: submissions}, nil
 }
 
 func (sqliteStore *Store) operatorDeploymentKeys(
@@ -267,16 +227,9 @@ func (sqliteStore *Store) operatorDeploymentKeys(
 		if err := rows.Scan(&deploymentID, &der); err != nil {
 			return nil, inconsistent("scan operator deployment key", err)
 		}
-		parsed, err := x509.ParsePKIXPublicKey(der)
+		publicKey, err := protocol.ParsePublicKeyDER(der)
 		if err != nil {
 			return nil, inconsistent("parse operator deployment key", err)
-		}
-		publicKey, ok := parsed.(ed25519.PublicKey)
-		if !ok || len(publicKey) != ed25519.PublicKeySize {
-			return nil, inconsistentMessage(
-				"deployment %s has a non-Ed25519 operator key",
-				deploymentID,
-			)
 		}
 		keys[deploymentID] = publicKey
 	}

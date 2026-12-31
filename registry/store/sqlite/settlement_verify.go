@@ -19,6 +19,9 @@ func (sqliteStore *Store) VerifySettlements(
 	registryKeyID string,
 	registryScope string,
 ) error {
+	if len(registryPublicKey) != ed25519.PublicKeySize {
+		return inconsistentMessage("settlement verification has an invalid registry public key")
+	}
 	tx, err := sqliteStore.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return inconsistent("begin settlement verification", err)
@@ -41,11 +44,7 @@ func (sqliteStore *Store) VerifySettlements(
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return inconsistent("iterate settlement IDs for verification", err)
-	}
-	if err := rows.Close(); err != nil {
-		return inconsistent("close settlement IDs for verification", err)
 	}
 	type revisionState struct {
 		revision     int64
@@ -338,8 +337,8 @@ func (sqliteStore *Store) verifySettlementRecordTx(
 }
 
 func validSettlementPeriod(value string) bool {
-	parsed, err := time.Parse("2006-01", value)
-	return err == nil && parsed.Format("2006-01") == value
+	_, err := time.Parse("2006-01", value)
+	return err == nil
 }
 
 func verifySettlementChainHash(
@@ -384,87 +383,9 @@ func recomputeSettlementDerived(
 	record store.SettlementRecord,
 	measuredWeight int64,
 ) (store.SettlementRecord, error) {
-	monthlyBasis := make(map[string]int64, 12)
-	for _, source := range record.RevenueSources {
-		month := source.RevenuePeriod[:len("2006-01")]
-		next, ok := checkedRevenueAdd(
-			monthlyBasis[month],
-			source.CommissionBasisMinor,
-		)
-		if !ok {
-			return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
-		}
-		monthlyBasis[month] = next
-	}
 	periodStart, _ := time.Parse("2006-01", record.Period)
-	ttmStart := periodStart.AddDate(0, -11, 0)
-	var ttmBasis int64
-	record.TTMMonths = make([]store.SettlementTTMMonth, 0, 12)
-	for offset := 0; offset < 12; offset++ {
-		month := ttmStart.AddDate(0, offset, 0).Format("2006-01")
-		basis := monthlyBasis[month]
-		pool := protocol.RevenueCommissionMinor(basis)
-		var ok bool
-		ttmBasis, ok = checkedRevenueAdd(ttmBasis, basis)
-		if !ok {
-			return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
-		}
-		record.TTMMonths = append(record.TTMMonths, store.SettlementTTMMonth{
-			Period:                     month,
-			CommissionBasisMinor:       basis,
-			NetworkCommissionPoolMinor: pool,
-		})
-	}
-	record.CommissionBasisMinor = monthlyBasis[record.Period]
-	record.NetworkCommissionPoolMinor = protocol.RevenueCommissionMinor(
-		record.CommissionBasisMinor,
-	)
-	record.TTMCommissionBasisMinor = ttmBasis
-	record.TTMNetworkCommissionPoolMinor = protocol.RevenueCommissionMinor(
-		ttmBasis,
-	)
-	earlier, prior, recent := settlementThreeMonthAverages(record.TTMMonths)
-	record.EarlierThreeMonthAverageMinor = earlier
-	record.PriorThreeMonthAverageMinor = prior
-	record.RecentThreeMonthAverageMinor = recent
-	record.PriorGrowthBasisPoints = settlementGrowthBasisPoints(earlier, prior)
-	record.RecentGrowthBasisPoints = settlementGrowthBasisPoints(prior, recent)
-	record.AccelerationBasisPoints = clampInt64(
-		record.RecentGrowthBasisPoints-record.PriorGrowthBasisPoints,
-		protocol.SettlementMinimumAccelerationBasisPoints,
-		protocol.SettlementMaximumAccelerationBasisPoints,
-	)
-	record.ValuationAdjustmentBasisPoints = clampInt64(
-		record.RecentGrowthBasisPoints/
-			protocol.SettlementAccelerationAdjustmentDivisor+
-			record.AccelerationBasisPoints/
-				protocol.SettlementAccelerationAdjustmentDivisor,
-		protocol.SettlementMinimumValuationAdjustmentBasisPoints,
-		protocol.SettlementMaximumValuationAdjustmentBasisPoints,
-	)
-	var ok bool
-	record.EffectiveValuationMultiplierBasisPoints, ok = multiplyBasisPoints(
-		record.BaseValuationMultiplierBasisPoints,
-		10_000+record.ValuationAdjustmentBasisPoints,
-	)
-	if !ok {
-		return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
-	}
-	record.IndicativeNetworkValueMinor, ok = multiplyBasisPoints(
-		record.TTMCommissionBasisMinor,
-		record.EffectiveValuationMultiplierBasisPoints,
-	)
-	if !ok {
-		return store.SettlementRecord{}, store.ErrRevenueAggregateOverflow
-	}
-	ratios, err := settlementRatios(record.WeightSources, measuredWeight)
-	if err != nil {
+	if err := calculateSettlementValue(&record, periodStart.AddDate(0, -11, 0)); err != nil {
 		return store.SettlementRecord{}, err
 	}
-	record.Allocations, err = allocateSettlementAmounts(
-		ratios,
-		record.NetworkCommissionPoolMinor,
-		record.IndicativeNetworkValueMinor,
-	)
-	return record, err
+	return allocateSettlement(record, measuredWeight)
 }

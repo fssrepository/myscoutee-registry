@@ -429,20 +429,11 @@ func validateExitReviewDate(
 	now time.Time,
 	requireCompletedDay bool,
 ) error {
-	parsed, err := time.Parse("2006-01-02", value)
-	if err != nil || parsed.Format("2006-01-02") != value {
+	parsed, err := time.Parse(time.DateOnly, value)
+	if err != nil {
 		return fmt.Errorf("%s must be a canonical UTC date", name)
 	}
-	today := time.Date(
-		now.UTC().Year(),
-		now.UTC().Month(),
-		now.UTC().Day(),
-		0,
-		0,
-		0,
-		0,
-		time.UTC,
-	)
+	today := dayStart(now)
 	if requireCompletedDay {
 		if !parsed.Before(today) {
 			return fmt.Errorf("%s must identify a completed UTC day", name)
@@ -522,19 +513,19 @@ func exitReviewProtocolReview(item store.ExitReview) protocol.ExitReview {
 		events = append(events, exitReviewServiceProtocolEvent(event))
 	}
 	return protocol.ExitReview{
-		Record:                record,
-		Status:                item.Status,
-		LatestEventIndex:      item.LatestEventIndex,
-		LatestEventHash:       item.LatestEventHash,
-		LatestAction:          item.LatestAction,
-		LatestEffectiveDate:   item.LatestEffectiveDate,
-		LatestActorRole:       item.LatestActorRole,
-		LatestActorID:         item.LatestActorID,
-		LatestReference:       item.LatestReference,
-		LatestEvidenceHash:    item.LatestEvidenceHash,
-		LatestReasonCode:      item.LatestReasonCode,
-		LatestAcceptedAt:      item.LatestAcceptedAt,
-		Events:                events,
+		Record:              record,
+		Status:              item.Status,
+		LatestEventIndex:    item.LatestEventIndex,
+		LatestEventHash:     item.LatestEventHash,
+		LatestAction:        item.LatestAction,
+		LatestEffectiveDate: item.LatestEffectiveDate,
+		LatestActorRole:     item.LatestActorRole,
+		LatestActorID:       item.LatestActorID,
+		LatestReference:     item.LatestReference,
+		LatestEvidenceHash:  item.LatestEvidenceHash,
+		LatestReasonCode:    item.LatestReasonCode,
+		LatestAcceptedAt:    item.LatestAcceptedAt,
+		Events:              events,
 	}
 }
 
@@ -544,7 +535,7 @@ func exitReviewServiceProtocolRecord(
 	deployments := make([]protocol.ExitReviewDeployment, 0, len(record.Deployments))
 	for _, item := range record.Deployments {
 		deployments = append(deployments, protocol.ExitReviewDeployment{
-			MemberOrder:       item.MemberOrder,
+			MemberOrder:      item.MemberOrder,
 			DeploymentID:     item.DeploymentID,
 			ClaimActionID:    item.ClaimActionID,
 			ClaimState:       item.ClaimState,

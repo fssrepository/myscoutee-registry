@@ -19,7 +19,9 @@ command comes from this registry feed.
 ## Publication boundary
 
 There is deliberately no public publish endpoint. A registry administrator
-uses the local binary against the registry's own SQLite volume and signing key:
+uses the local binary with the initialized registry's SQLite volume and signing
+key. Publication refuses a missing or uninitialized registry even when first-run
+key generation is enabled.
 
 ```text
 /registry publish-announcement --file PATH

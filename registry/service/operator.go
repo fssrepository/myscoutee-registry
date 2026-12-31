@@ -2,12 +2,9 @@ package service
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -122,7 +119,7 @@ func (registry *Service) ApplyOperatorAction(
 		}
 		return protocol.OperatorActionResponse{}, err
 	}
-	publicKey, err := parseStoredPublicKey(deployment.PublicKeyDER)
+	publicKey, err := protocol.ParsePublicKeyDER(deployment.PublicKeyDER)
 	if err != nil {
 		return protocol.OperatorActionResponse{}, fmt.Errorf(
 			"%w: invalid deployment public key: %v",
@@ -363,12 +360,6 @@ func validateOperatorActionRequest(
 				"authority_attested must be true",
 			)
 		}
-		if !hasClaimVerification {
-			return validated, requestError(
-				"invalid_request",
-				"structured company verification fields are required",
-			)
-		}
 		if hasAvatar {
 			if err := validateOperatorAvatarURL(request.OperatorAvatarURL); err != nil {
 				return validated, err
@@ -449,15 +440,14 @@ func validateOperatorEmail(value string) error {
 	if err := validateClaimText("verification_contact_email", value, 254); err != nil {
 		return err
 	}
-	if value != strings.ToLower(value) || !strings.Contains(value, "@") {
+	local, domain, found := strings.Cut(value, "@")
+	if value != strings.ToLower(value) || !found {
 		return requestError(
 			"invalid_request",
 			"verification_contact_email must be a canonical lowercase email address",
 		)
 	}
-	local, domain, found := strings.Cut(value, "@")
-	if !found ||
-		strings.Contains(domain, "@") ||
+	if strings.Contains(domain, "@") ||
 		len(local) > 64 ||
 		local == "" ||
 		domain == "" ||
@@ -503,18 +493,7 @@ func validateOperatorHTTPSURL(name, value string) error {
 	if err := validateClaimText(name, value, 2048); err != nil {
 		return err
 	}
-	parsed, err := url.Parse(value)
-	if err != nil ||
-		parsed.Scheme != "https" ||
-		parsed.Host == "" ||
-		parsed.User != nil ||
-		parsed.Fragment != "" {
-		return requestError(
-			"invalid_request",
-			name+" must be an absolute HTTPS URL without credentials or fragment",
-		)
-	}
-	return nil
+	return validateSafeHTTPSURL(name, value, false)
 }
 
 func (registry *Service) operatorActionReceipt(
@@ -691,7 +670,7 @@ func (registry *Service) Leaderboard(
 	}
 
 	nextCursor := ""
-	if hasMore && len(records) > 0 {
+	if hasMore {
 		last := records[len(records)-1]
 		state.AfterWeight = last.SortWeight
 		state.AfterID = last.RowID
@@ -805,7 +784,7 @@ func (registry *Service) LeaderboardDeployments(
 		})
 	}
 	nextCursor := ""
-	if hasMore && len(records) > 0 {
+	if hasMore {
 		last := records[len(records)-1]
 		state.AfterWeight = last.SortWeight
 		state.AfterID = last.DeploymentID
@@ -848,22 +827,20 @@ func (registry *Service) leaderboardState(
 		return state, true, nil
 	}
 
-	throughPeriod := requestedThroughPeriod
 	latestCompleteMonth := monthStart(registry.canonicalNow()).AddDate(0, -1, 0)
-	if throughPeriod == "" {
-		throughPeriod = latestCompleteMonth.Format("2006-01")
-	} else {
-		parsed, err := time.Parse("2006-01", throughPeriod)
+	parsedThrough := latestCompleteMonth
+	if requestedThroughPeriod != "" {
+		parsed, err := time.Parse("2006-01", requestedThroughPeriod)
 		if err != nil ||
-			parsed.Format("2006-01") != throughPeriod ||
 			parsed.After(latestCompleteMonth) {
 			return leaderboardCursor{}, false, requestError(
 				"invalid_request",
 				"through_period must be a completed UTC month in YYYY-MM format",
 			)
 		}
+		parsedThrough = parsed
 	}
-	parsedThrough, _ := time.Parse("2006-01", throughPeriod)
+	throughPeriod := parsedThrough.Format("2006-01")
 	fromPeriod := parsedThrough.AddDate(0, -5, 0).Format("2006-01")
 	boundary, err := registry.store.LeaderboardBoundary(ctx)
 	if err != nil {
@@ -1013,46 +990,29 @@ func (registry *Service) encodeLeaderboardCursor(
 	cursor leaderboardCursor,
 ) (string, error) {
 	cursor.Version = 3
-	payload, err := json.Marshal(cursor)
-	if err != nil {
-		return "", fmt.Errorf("encode leaderboard cursor: %w", err)
-	}
-	signature := registry.signingKey.Sign(leaderboardCursorMessage(payload))
-	return base64.RawURLEncoding.EncodeToString(payload) + "." +
-		base64.RawURLEncoding.EncodeToString(signature), nil
+	return registry.encodeCursor(cursor, leaderboardCursorMessage)
 }
 
 func (registry *Service) decodeLeaderboardCursor(
 	value string,
 ) (leaderboardCursor, error) {
-	if len(value) > 4096 {
-		return leaderboardCursor{}, requestError("invalid_cursor", "cursor is malformed")
-	}
-	payloadText, signatureText, found := strings.Cut(value, ".")
-	if !found || strings.Contains(signatureText, ".") {
-		return leaderboardCursor{}, requestError("invalid_cursor", "cursor is malformed")
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(payloadText)
+	payload, signature, err := splitCursor(value)
 	if err != nil {
-		return leaderboardCursor{}, requestError("invalid_cursor", "cursor is malformed")
+		return leaderboardCursor{}, err
 	}
 	var cursor leaderboardCursor
-	decoder := json.NewDecoder(strings.NewReader(string(payload)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&cursor); err != nil ||
+	if !validCursorPayload(payload, &cursor) ||
 		(cursor.Version != 2 && cursor.Version != 3) {
 		return leaderboardCursor{}, requestError(
 			"invalid_cursor",
 			"cursor payload is invalid",
 		)
 	}
-	signature, err := base64.RawURLEncoding.DecodeString(signatureText)
-	if err != nil ||
-		!protocol.Verify(
-			registry.signingKey.PublicKey(),
-			leaderboardCursorMessageForVersion(payload, cursor.Version),
-			signature,
-		) {
+	if !protocol.Verify(
+		registry.signingKey.PublicKey(),
+		leaderboardCursorMessageForVersion(payload, cursor.Version),
+		signature,
+	) {
 		return leaderboardCursor{}, requestError(
 			"invalid_cursor",
 			"cursor signature is invalid",
@@ -1063,6 +1023,7 @@ func (registry *Service) decodeLeaderboardCursor(
 		cursor.TransferEventHeadHash = protocol.OwnershipTransferZeroHash
 	}
 	if cursor.SnapshotID == "" ||
+		!validUTCTimestamp(cursor.CreatedAt) ||
 		!periodPattern.MatchString(cursor.FromPeriod) ||
 		!periodPattern.MatchString(cursor.ThroughPeriod) ||
 		!protocol.IsDigest(cursor.LedgerHeadHash) ||

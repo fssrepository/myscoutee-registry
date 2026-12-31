@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math/bits"
 	"testing"
 	"time"
 
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
+	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
 func TestMerkleIndexAppendsCompactNodesAndServesHistoricalProofs(t *testing.T) {
@@ -146,11 +148,12 @@ func TestMerkleIndexAppendsCompactNodesAndServesHistoricalProofs(t *testing.T) {
 	}
 }
 
-func TestVerifyMerkleTreeDetectsPersistedNodeTampering(t *testing.T) {
+func indexedLedger(t *testing.T) *Store {
+	t.Helper()
 	registryStore := newLedgerIntegrityStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	for index := 1; index <= 4; index++ {
-		input := ledgerIntegrityBatchInput(fmt.Sprintf("tamper_%02d", index))
+		input := ledgerIntegrityBatchInput(fmt.Sprintf("indexed_%02d", index))
 		if _, _, err := registryStore.AcceptInstallationBatch(
 			ctx,
 			input,
@@ -164,6 +167,12 @@ func TestVerifyMerkleTreeDetectsPersistedNodeTampering(t *testing.T) {
 	if err := registryStore.VerifyMerkleTree(ctx); err != nil {
 		t.Fatalf("verify Merkle index before corruption: %v", err)
 	}
+	return registryStore
+}
+
+func TestVerifyMerkleTreeDetectsPersistedNodeTampering(t *testing.T) {
+	registryStore := indexedLedger(t)
+	ctx := t.Context()
 	if _, err := registryStore.db.Exec(
 		"DROP TRIGGER ledger_merkle_nodes_no_update",
 	); err != nil {
@@ -178,5 +187,50 @@ func TestVerifyMerkleTreeDetectsPersistedNodeTampering(t *testing.T) {
 	}
 	if err := registryStore.VerifyMerkleTree(ctx); err == nil {
 		t.Fatal("tampered persisted Merkle node unexpectedly verified")
+	}
+}
+
+// A legacy database may have only part of its index when it is opened.
+func TestMerkleMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     []string
+		wantNodes int
+		conflict  bool
+	}{
+		{"empty", []string{"DELETE FROM ledger_merkle_nodes"}, 3, false},
+		{"partial", []string{"DELETE FROM ledger_merkle_nodes WHERE tree_level=2"}, 3, false},
+		{"conflict rolls back earlier inserts", []string{
+			"DELETE FROM ledger_merkle_nodes WHERE tree_level=1",
+			"DROP TRIGGER ledger_merkle_nodes_no_update",
+			"UPDATE ledger_merkle_nodes SET node_hash=zeroblob(32)",
+		}, 1, true},
+		{"extra node", []string{"INSERT INTO ledger_merkle_nodes VALUES(3,0,zeroblob(32))"}, 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := indexedLedger(t)
+			ctx := t.Context()
+			for _, stmt := range append([]string{"DROP TRIGGER ledger_merkle_nodes_no_delete"}, tc.setup...) {
+				if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				err := reconcileMerkleTree(ctx, s.db)
+				if tc.conflict {
+					if !errors.Is(err, store.ErrInconsistentState) {
+						t.Fatalf("expected index conflict, got %v", err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				} else if err := s.VerifyMerkleTree(ctx); err != nil {
+					t.Fatal(err)
+				}
+				var count int
+				if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM ledger_merkle_nodes").Scan(&count); err != nil || count != tc.wantNodes {
+					t.Fatalf("nodes=%d, error=%v", count, err)
+				}
+			}
+		})
 	}
 }

@@ -1,6 +1,15 @@
 package protocol
 
-import "testing"
+import (
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"testing"
+)
 
 func TestCanonicalMessagesUseExactFieldsAndFinalLF(t *testing.T) {
 	t.Parallel()
@@ -254,5 +263,56 @@ func TestStructuredOperatorClaimCanonicalPayloadCommitsEveryField(t *testing.T) 
 	)
 	if Digest([]byte(payload)) == Digest(changed) {
 		t.Fatalf("changing a private claim field must change the canonical digest")
+	}
+}
+
+func TestProtocolFieldBoundaries(t *testing.T) {
+	for _, scope := range []string{"abc", "9.x:y_z-0", strings.Repeat("a", 128)} {
+		if !IsRegistryScope(scope) {
+			t.Error(scope)
+		}
+	}
+	for _, scope := range []string{"ab", strings.Repeat("a", 129), "a b", "a/b", "aZb", "ab{", "_ab", "-ab", "a\nb"} {
+		if IsRegistryScope(scope) {
+			t.Error(scope)
+		}
+	}
+	for _, bad := range []string{"SHA256:" + strings.Repeat("a", 64), "sha256:" + strings.Repeat("A", 64), "sha256:" + strings.Repeat("0", 63) + "g", "sha256:" + strings.Repeat("0", 63) + "/"} {
+		if IsDigest(bad) {
+			t.Error(bad)
+		}
+	}
+	other, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(other.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"AQID", "AQID\n", base64.StdEncoding.EncodeToString(der)} {
+		if _, _, err := ParsePublicKey(key); !errors.Is(err, ErrInvalidPublicKey) {
+			t.Fatal(err)
+		}
+	}
+	if got := string(NetworkIdentityCommitmentMessage(12, "suite", "output")); got != "myscoutee-network-identity-commitment-v1\n12\nsuite\noutput\n" {
+		t.Fatal(got)
+	}
+}
+
+func TestEd25519CanonicalEncoding(t *testing.T) {
+	if _, _, err := EncodePublicKey(nil); !errors.Is(err, ErrInvalidPublicKey) || MatchesPublicKeyDER(nil, nil) {
+		t.Fatal(err)
+	}
+	key := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	_, der, err := EncodePublicKey(key)
+	if err != nil || !MatchesPublicKeyDER(key, der) {
+		t.Fatal(err)
+	}
+	// Extra NULL field inside SubjectPublicKeyInfo is not part of the canonical key.
+	der = append(der, 5, 0)
+	der[1] += 2
+	if _, _, err := ParsePublicKey(base64.StdEncoding.EncodeToString(der)); !errors.Is(err, ErrInvalidPublicKey) {
+		t.Fatal(err)
 	}
 }

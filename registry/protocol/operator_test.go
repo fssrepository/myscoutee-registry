@@ -142,3 +142,15 @@ func TestOperatorReceiptMessageKeepsV1WithoutSourceAnchors(t *testing.T) {
 		t.Fatalf("unanchored operator receipt changed its v1 canonical form")
 	}
 }
+
+func TestOperatorPartialSourceAnchorDoesNotDowngradeToV1(t *testing.T) {
+	const privateHash = "private-record-hash"
+	audit := OperatorAuditMessage(1, "action", "deployment", "subject", "related", OperatorActionRedeemClientToken,
+		"payload", "accepted", "state", "group", "link", "token", "token-hash", "", privateHash, "expires", "previous")
+	receipt := OperatorActionReceiptMessage(OperatorActionReceipt{SourcePrivateRecordHash: privateHash})
+	for kind, message := range map[string][]byte{"audit": audit, "action-receipt": receipt} {
+		if !bytes.HasPrefix(message, []byte("myscoutee-registry-operator-"+kind+"-v2\n")) || !bytes.Contains(message, []byte("\n"+privateHash+"\n")) {
+			t.Errorf("%s lost its source binding: %q", kind, message)
+		}
+	}
+}

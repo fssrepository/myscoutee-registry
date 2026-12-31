@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
-	"path/filepath"
-	"sort"
+	"io/fs"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -14,7 +14,7 @@ import (
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
-func migrate(ctx context.Context, db *sql.DB) error {
+func migrate(ctx context.Context, db *sql.DB, files fs.FS) error {
 	if _, err := db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version     INTEGER PRIMARY KEY,
@@ -24,19 +24,16 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("create schema migrations table: %w", err)
 	}
 
-	entries, err := migrationFiles.ReadDir("migrations")
+	// fs.ReadDir returns the zero-padded migration names in lexical order.
+	entries, err := fs.ReadDir(files, "migrations")
 	if err != nil {
 		return fmt.Errorf("list embedded migrations: %w", err)
 	}
-	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sql") {
-			names = append(names, entry.Name())
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".sql") {
+			continue
 		}
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
 		version, err := migrationVersion(name)
 		if err != nil {
 			return err
@@ -53,7 +50,7 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		if err != sql.ErrNoRows {
 			return fmt.Errorf("check migration %s: %w", name, err)
 		}
-		contents, err := migrationFiles.ReadFile(filepath.Join("migrations", name))
+		contents, err := fs.ReadFile(files, path.Join("migrations", name))
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}

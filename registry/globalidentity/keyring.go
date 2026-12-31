@@ -8,19 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"sort"
 	"time"
 
 	"github.com/cloudflare/circl/oprf"
+	"github.com/fssrepository/myscoutee-registry/registry/internal/keyfile"
 )
 
 const (
 	SuiteName = "P256-SHA256"
 	ModeName  = "VOPRF"
 
-	keySeedSize = 32
+	keySeedSize    = 32
+	maxKeyRingSize = 64 * 1024
 )
 
 var deriveInfo = []byte("myscoutee-global-identity-v1")
@@ -54,52 +54,51 @@ type persistedKey struct {
 	ActivatedAt string `json:"activated_at"`
 }
 
+// MarshalText rejects years that the persisted RFC3339 reader cannot load.
+func activationTime(now func() time.Time) (string, error) {
+	if now == nil {
+		now = time.Now
+	}
+	text, err := now().UTC().Truncate(time.Second).MarshalText()
+	if err != nil {
+		return "", fmt.Errorf("invalid global identity activation time: %w", err)
+	}
+	return string(text), nil
+}
+
 func LoadOrGenerate(
 	path string,
 	allowGenerate bool,
 	now func() time.Time,
 ) (*KeyRing, bool, error) {
-	ring, err := Load(path)
-	if err == nil {
-		return ring, false, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, false, err
-	}
-	if !allowGenerate {
-		return nil, false, fmt.Errorf(
-			"global identity VOPRF keyring is absent at %s and generation is disabled",
-			path,
-		)
-	}
-	if now == nil {
-		now = time.Now
+	return keyfile.LoadOrGenerate(path, allowGenerate,
+		"global identity VOPRF keyring is absent at %s and generation is disabled", Load,
+		func() (*KeyRing, error) {
+			var persisted persistedKeyRing
+			if err := persisted.appendVersion(now, rand.Reader); err != nil {
+				return nil, err
+			}
+			if err := writeKeyRing(path, persisted, true); err != nil {
+				return nil, err
+			}
+			return Load(path)
+		})
+}
+
+func (persisted *persistedKeyRing) appendVersion(now func() time.Time, random io.Reader) error {
+	activatedAt, err := activationTime(now)
+	if err != nil {
+		return err
 	}
 	seed := make([]byte, keySeedSize)
-	if _, err := io.ReadFull(rand.Reader, seed); err != nil {
-		return nil, false, fmt.Errorf("generate global identity VOPRF seed: %w", err)
+	defer clearBytes(seed)
+	if _, err := io.ReadFull(random, seed); err != nil {
+		return fmt.Errorf("generate global identity VOPRF seed: %w", err)
 	}
-	persisted := persistedKeyRing{
-		ActiveVersion: 1,
-		Keys: []persistedKey{{
-			Version:     1,
-			Seed:        base64.StdEncoding.EncodeToString(seed),
-			ActivatedAt: now().UTC().Truncate(time.Second).Format(time.RFC3339),
-		}},
-	}
-	clearBytes(seed)
-	if err := writeKeyRing(path, persisted, true); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			ring, loadErr := Load(path)
-			return ring, false, loadErr
-		}
-		return nil, false, err
-	}
-	ring, err = parseKeyRing(persisted)
-	if err != nil {
-		return nil, false, err
-	}
-	return ring, true, nil
+	// parseKeyRing enforces consecutive versions starting at one.
+	persisted.ActiveVersion = int64(len(persisted.Keys)) + 1
+	persisted.Keys = append(persisted.Keys, persistedKey{Version: persisted.ActiveVersion, Seed: base64.StdEncoding.EncodeToString(seed), ActivatedAt: activatedAt})
+	return nil
 }
 
 func Load(path string) (*KeyRing, error) {
@@ -111,45 +110,9 @@ func Load(path string) (*KeyRing, error) {
 }
 
 func readPersistedKeyRing(path string) (persistedKeyRing, error) {
-	info, err := os.Lstat(path)
+	contents, err := keyfile.Read(path, "global identity VOPRF keyring", maxKeyRingSize)
 	if err != nil {
-		return persistedKeyRing{},
-			fmt.Errorf("read global identity VOPRF keyring: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return persistedKeyRing{}, errors.New(
-			"global identity VOPRF keyring must be a regular non-symlink file",
-		)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return persistedKeyRing{}, errors.New(
-			"global identity VOPRF keyring must not be accessible by group or other users",
-		)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return persistedKeyRing{},
-			fmt.Errorf("open global identity VOPRF keyring: %w", err)
-	}
-	defer file.Close()
-	opened, err := file.Stat()
-	if err != nil {
-		return persistedKeyRing{},
-			fmt.Errorf("stat global identity VOPRF keyring: %w", err)
-	}
-	if !os.SameFile(info, opened) {
-		return persistedKeyRing{}, errors.New(
-			"global identity VOPRF keyring was replaced while being opened",
-		)
-	}
-	contents, err := io.ReadAll(io.LimitReader(file, 64*1024+1))
-	if err != nil {
-		return persistedKeyRing{},
-			fmt.Errorf("read global identity VOPRF keyring: %w", err)
-	}
-	if len(contents) > 64*1024 {
-		return persistedKeyRing{},
-			errors.New("global identity VOPRF keyring is unexpectedly large")
+		return persistedKeyRing{}, err
 	}
 	var persisted persistedKeyRing
 	decoder := json.NewDecoder(bytes.NewReader(contents))
@@ -175,30 +138,19 @@ func Rotate(path string, now func() time.Time) (PublicKey, error) {
 	if err != nil {
 		return PublicKey{}, err
 	}
-	ring, err := parseKeyRing(persisted)
-	if err != nil {
+	if _, err := parseKeyRing(persisted); err != nil {
 		return PublicKey{}, err
 	}
-	if now == nil {
-		now = time.Now
+	if err := persisted.appendVersion(now, rand.Reader); err != nil {
+		return PublicKey{}, err
 	}
-	versions := ring.PublicKeys()
-	nextVersion := versions[len(versions)-1].Version + 1
-	seed := make([]byte, keySeedSize)
-	if _, err := io.ReadFull(rand.Reader, seed); err != nil {
-		return PublicKey{}, fmt.Errorf("generate rotated VOPRF seed: %w", err)
-	}
-	activatedAt := now().UTC().Truncate(time.Second).Format(time.RFC3339)
-	persisted.ActiveVersion = nextVersion
-	persisted.Keys = append(persisted.Keys, persistedKey{
-		Version:     nextVersion,
-		Seed:        base64.StdEncoding.EncodeToString(seed),
-		ActivatedAt: activatedAt,
-	})
-	clearBytes(seed)
 	if err := writeKeyRing(path, persisted, false); err != nil {
 		return PublicKey{}, err
 	}
+	return loadRotation(path, persisted.ActiveVersion)
+}
+
+func loadRotation(path string, nextVersion int64) (PublicKey, error) {
 	rotated, err := Load(path)
 	if err != nil {
 		return PublicKey{}, err
@@ -255,36 +207,51 @@ func (ring *KeyRing) Evaluate(
 		return nil, nil, nil, errors.New("blinded VOPRF element is invalid")
 	}
 	server := oprf.NewVerifiableServer(suite, key.privateKey)
-	evaluation, err := server.Evaluate(&oprf.EvaluationRequest{
+	return evaluateElement(key.public.PublicKey, element, server.Evaluate)
+}
+
+func evaluateElement(public []byte, element oprf.Blinded, evaluate func(*oprf.EvaluationRequest) (*oprf.Evaluation, error)) ([]byte, []byte, []byte, error) {
+	evaluation, err := evaluate(&oprf.EvaluationRequest{
 		Elements: []oprf.Blinded{element},
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("evaluate blinded VOPRF element: %w", err)
 	}
-	if len(evaluation.Elements) != 1 || evaluation.Proof == nil {
+	if evaluation == nil || len(evaluation.Elements) != 1 || evaluation.Elements[0] == nil || evaluation.Proof == nil {
 		return nil, nil, nil, errors.New("VOPRF evaluation result is incomplete")
 	}
-	evaluated, err := evaluation.Elements[0].MarshalBinaryCompress()
+	return encodeEvaluation(public, evaluation.Elements[0].MarshalBinaryCompress, evaluation.Proof.MarshalBinary)
+}
+
+func encodeEvaluation(public []byte, encodeElement, encodeProof func() ([]byte, error)) ([]byte, []byte, []byte, error) {
+	evaluated, err := encodeElement()
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("encode evaluated VOPRF element: %w", err)
 	}
-	encodedProof, err := evaluation.Proof.MarshalBinary()
+	encodedProof, err := encodeProof()
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("encode VOPRF DLEQ proof: %w", err)
 	}
-	if len(key.public.PublicKey) != 33 ||
+	if len(public) != 33 ||
 		len(evaluated) != 33 ||
 		len(encodedProof) != 64 {
 		return nil, nil, nil,
 			errors.New("VOPRF evaluation has a non-canonical encoded length")
 	}
-	return append([]byte(nil), key.public.PublicKey...),
+	return append([]byte(nil), public...),
 		evaluated,
 		encodedProof,
 		nil
 }
 
 func parseKeyRing(persisted persistedKeyRing) (*KeyRing, error) {
+	return parseKeyRingWith(persisted, oprf.DeriveKey, (*oprf.PublicKey).MarshalBinary)
+}
+
+func parseKeyRingWith(persisted persistedKeyRing,
+	derive func(oprf.Suite, oprf.Mode, []byte, []byte) (*oprf.PrivateKey, error),
+	encode func(*oprf.PublicKey) ([]byte, error),
+) (*KeyRing, error) {
 	if persisted.ActiveVersion < 1 || len(persisted.Keys) == 0 {
 		return nil, errors.New("global identity VOPRF keyring is empty")
 	}
@@ -310,7 +277,7 @@ func parseKeyRing(persisted persistedKeyRing) (*KeyRing, error) {
 				"global identity VOPRF seed must be canonical padded base64",
 			)
 		}
-		privateKey, err := oprf.DeriveKey(
+		privateKey, err := derive(
 			oprf.SuiteP256,
 			oprf.VerifiableMode,
 			seed,
@@ -320,7 +287,7 @@ func parseKeyRing(persisted persistedKeyRing) (*KeyRing, error) {
 		if err != nil {
 			return nil, fmt.Errorf("derive global identity VOPRF key %d: %w", item.Version, err)
 		}
-		publicKey, err := privateKey.Public().MarshalBinary()
+		publicKey, err := encode(privateKey.Public())
 		if err != nil {
 			return nil, fmt.Errorf("encode global identity VOPRF public key %d: %w", item.Version, err)
 		}
@@ -347,65 +314,24 @@ func parseKeyRing(persisted persistedKeyRing) (*KeyRing, error) {
 }
 
 func writeKeyRing(path string, persisted persistedKeyRing, exclusive bool) error {
-	contents, err := json.MarshalIndent(persisted, "", "  ")
+	return publishKeyRing(path, persisted, exclusive, json.MarshalIndent)
+}
+
+func publishKeyRing(path string, persisted persistedKeyRing, exclusive bool, marshal func(any, string, string) ([]byte, error)) error {
+	contents, err := marshal(persisted, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode global identity VOPRF keyring: %w", err)
 	}
 	contents = append(contents, '\n')
-	directory := filepath.Dir(path)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("create global identity VOPRF key directory: %w", err)
+	if len(contents) > maxKeyRingSize {
+		return fmt.Errorf("global identity VOPRF keyring exceeds %d bytes", maxKeyRingSize)
 	}
-	temp, err := os.CreateTemp(directory, ".global-identity-voprf-*")
-	if err != nil {
-		return fmt.Errorf("create temporary VOPRF keyring: %w", err)
-	}
-	tempPath := temp.Name()
-	defer os.Remove(tempPath)
-	if err := temp.Chmod(0o600); err != nil {
-		temp.Close()
-		return fmt.Errorf("restrict temporary VOPRF keyring: %w", err)
-	}
-	if _, err := temp.Write(contents); err != nil {
-		temp.Close()
-		return fmt.Errorf("write temporary VOPRF keyring: %w", err)
-	}
-	if err := temp.Sync(); err != nil {
-		temp.Close()
-		return fmt.Errorf("sync temporary VOPRF keyring: %w", err)
-	}
-	if err := temp.Close(); err != nil {
-		return fmt.Errorf("close temporary VOPRF keyring: %w", err)
-	}
+	const label = "global identity VOPRF keyring"
+	const pattern = ".global-identity-voprf-*"
 	if exclusive {
-		if err := os.Link(tempPath, path); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return os.ErrExist
-			}
-			return fmt.Errorf("publish VOPRF keyring: %w", err)
-		}
-	} else {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return fmt.Errorf("inspect VOPRF keyring before rotation: %w", err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
-			info.Mode().Perm()&0o077 != 0 {
-			return errors.New("existing VOPRF keyring is not a secure regular file")
-		}
-		if err := os.Rename(tempPath, path); err != nil {
-			return fmt.Errorf("publish rotated VOPRF keyring: %w", err)
-		}
+		return keyfile.Create(path, label, pattern, contents)
 	}
-	directoryHandle, err := os.Open(directory)
-	if err != nil {
-		return fmt.Errorf("open VOPRF keyring directory: %w", err)
-	}
-	if err := directoryHandle.Sync(); err != nil {
-		directoryHandle.Close()
-		return fmt.Errorf("sync VOPRF keyring directory: %w", err)
-	}
-	return directoryHandle.Close()
+	return keyfile.Replace(path, label, pattern, contents)
 }
 
 func clearBytes(value []byte) {

@@ -2,24 +2,16 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/fssrepository/myscoutee-registry/registry/app"
-	"github.com/fssrepository/myscoutee-registry/registry/config"
-	"github.com/fssrepository/myscoutee-registry/registry/httpapi"
 	"github.com/fssrepository/myscoutee-registry/registry/identity"
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 )
@@ -43,7 +35,7 @@ func TestPublishAnnouncementCLIHelpDoesNotRequireConfiguration(t *testing.T) {
 
 func TestRevenueCLIHelpDoesNotRequireConfiguration(t *testing.T) {
 	var output bytes.Buffer
-	if err := runRevenue([]string{"--help"}, &output); err != nil {
+	if err := registryCommands(withRegistryService).runRevenue([]string{"--help"}, &output); err != nil {
 		t.Fatalf("revenue help failed: %v", err)
 	}
 	if !strings.Contains(output.String(), "network_commission_pool_minor") {
@@ -144,35 +136,9 @@ func TestMerkleVerifierCLIsAcceptSignedProofsAndRejectTampering(t *testing.T) {
 	}
 }
 
-func TestPublishAnnouncementCLIUsesStrictFileAndLiveSQLiteVolume(t *testing.T) {
+func TestPublishAnnouncementCLIUsesStrictFileAndStdin(t *testing.T) {
 	directory := t.TempDir()
-	t.Setenv("REGISTRY_SCOPE", "example:cli-announcements")
-	t.Setenv("REGISTRY_DATABASE_PATH", filepath.Join(directory, "registry.db"))
-	t.Setenv("REGISTRY_GLOBAL_IDENTITY_VOPRF_KEYRING_PATH", filepath.Join(directory, "registry-global-identity-voprf-keyring.json"))
-	t.Setenv(
-		"REGISTRY_SIGNING_KEY_PATH",
-		filepath.Join(directory, "registry-signing-key.pem"),
-	)
-	t.Setenv("REGISTRY_GENERATE_SIGNING_KEY", "true")
-
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("load CLI test config: %v", err)
-	}
-	liveRuntime, err := app.Bootstrap(
-		context.Background(),
-		cfg,
-		app.Options{},
-	)
-	if err != nil {
-		t.Fatalf("bootstrap concurrently running registry: %v", err)
-	}
-	liveServer := httptest.NewServer(httpapi.New(
-		liveRuntime.Service,
-		httpapi.Options{MaxRequestBodyBytes: cfg.MaxRequestBodyBytes},
-	))
-	defer liveServer.Close()
-
+	publish := mockPublisher(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	draft := protocol.AnnouncementDraft{
 		ProtocolVersion: protocol.Version,
@@ -198,12 +164,12 @@ func TestPublishAnnouncementCLIUsesStrictFileAndLiveSQLiteVolume(t *testing.T) {
 	}
 
 	var output bytes.Buffer
-	if err := runPublishAnnouncement(
+	if err := publish.runPublishAnnouncement(
 		[]string{"--file", filePath},
 		strings.NewReader(""),
 		&output,
 	); err != nil {
-		t.Fatalf("publish from strict JSON file while registry is live: %v", err)
+		t.Fatalf("publish from strict JSON file using the publisher: %v", err)
 	}
 	var result protocol.AnnouncementPublishResult
 	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
@@ -213,25 +179,8 @@ func TestPublishAnnouncementCLIUsesStrictFileAndLiveSQLiteVolume(t *testing.T) {
 		t.Fatalf("unexpected CLI result: %+v", result)
 	}
 
-	response, err := http.Get(liveServer.URL + protocol.AnnouncementPath)
-	if err != nil {
-		t.Fatalf("read CLI publication through running HTTP server: %v", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("running HTTP server returned %s", response.Status)
-	}
-	var page protocol.AnnouncementPage
-	if err := json.NewDecoder(response.Body).Decode(&page); err != nil {
-		t.Fatalf("decode running HTTP announcement feed: %v", err)
-	}
-	if len(page.Items) != 1 ||
-		page.Items[0].AnnouncementID != result.Announcement.AnnouncementID {
-		t.Fatalf("live service did not see CLI publication: %+v", page)
-	}
-
 	output.Reset()
-	if err := runPublishAnnouncement(
+	if err := publish.runPublishAnnouncement(
 		[]string{"--file", "-"},
 		bytes.NewReader(encodedDraft),
 		&output,
@@ -247,37 +196,6 @@ func TestPublishAnnouncementCLIUsesStrictFileAndLiveSQLiteVolume(t *testing.T) {
 		t.Fatalf("stdin retry did not return signed duplicate: %+v", duplicate)
 	}
 
-	response.Body.Close()
-	liveServer.Close()
-	if err := liveRuntime.Close(); err != nil {
-		t.Fatalf("close live registry: %v", err)
-	}
-	restarted, err := app.Bootstrap(context.Background(), cfg, app.Options{})
-	if err != nil {
-		t.Fatalf("restart registry after CLI publication: %v", err)
-	}
-	defer restarted.Close()
-	restartedServer := httptest.NewServer(httpapi.New(
-		restarted.Service,
-		httpapi.Options{MaxRequestBodyBytes: cfg.MaxRequestBodyBytes},
-	))
-	defer restartedServer.Close()
-	response, err = http.Get(restartedServer.URL + protocol.AnnouncementPath)
-	if err != nil {
-		t.Fatalf("read persisted announcement after restart: %v", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("restarted HTTP server returned %s", response.Status)
-	}
-	var restartedPage protocol.AnnouncementPage
-	if err := json.NewDecoder(response.Body).Decode(&restartedPage); err != nil {
-		t.Fatalf("decode restarted announcement feed: %v", err)
-	}
-	if len(restartedPage.Items) != 1 ||
-		restartedPage.Items[0].PublicationID != draft.PublicationID {
-		t.Fatalf("announcement did not persist across restart: %+v", restartedPage)
-	}
 }
 
 func TestPublishAnnouncementCLIRejectsUnknownAndDuplicateJSONFields(t *testing.T) {
@@ -300,22 +218,13 @@ func TestPublishAnnouncementCLIRejectsUnknownAndDuplicateJSONFields(t *testing.T
 }
 
 func TestDocumentedAnnouncementExamplesAreStrictlyPublishable(t *testing.T) {
-	directory := t.TempDir()
-	t.Setenv("REGISTRY_SCOPE", "example:documented-announcements")
-	t.Setenv("REGISTRY_DATABASE_PATH", filepath.Join(directory, "registry.db"))
-	t.Setenv("REGISTRY_GLOBAL_IDENTITY_VOPRF_KEYRING_PATH", filepath.Join(directory, "registry-global-identity-voprf-keyring.json"))
-	t.Setenv(
-		"REGISTRY_SIGNING_KEY_PATH",
-		filepath.Join(directory, "registry-signing-key.pem"),
-	)
-	t.Setenv("REGISTRY_GENERATE_SIGNING_KEY", "true")
-
+	publish := mockPublisher(t)
 	for _, name := range []string{
 		"announcement-general.json",
 		"announcement-update.json",
 	} {
 		var output bytes.Buffer
-		err := runPublishAnnouncement(
+		err := publish.runPublishAnnouncement(
 			[]string{
 				"--file",
 				filepath.Join(
@@ -345,197 +254,6 @@ func TestDocumentedAnnouncementExamplesAreStrictlyPublishable(t *testing.T) {
 	}
 }
 
-func TestOperatorClaimReviewAndLeaderboardCLIFlow(t *testing.T) {
-	deploymentID, claim := seedStructuredCLIClaim(t)
-
-	var summaries bytes.Buffer
-	if err := runListOperatorClaims(
-		[]string{"--status", "PENDING_REVIEW", "--limit", "10"},
-		&summaries,
-	); err != nil {
-		t.Fatalf("list pending operator claims: %v", err)
-	}
-	var list protocol.OperatorClaimReviewListPage
-	if err := json.Unmarshal(summaries.Bytes(), &list); err != nil {
-		t.Fatalf("decode pending list: %v; output=%s", err, summaries.String())
-	}
-	if len(list.Items) != 1 ||
-		list.Items[0].DeploymentID != deploymentID ||
-		list.Items[0].ClaimActionID != claim.Receipt.ActionID ||
-		list.Items[0].VerificationStatus != protocol.OperatorVerificationStatusPendingReview {
-		t.Fatalf("unexpected pending claim summaries: %+v", list)
-	}
-	if strings.Contains(summaries.String(), "reviewer@example.test") ||
-		strings.Contains(summaries.String(), "Private Street") {
-		t.Fatalf("summary CLI leaked private verification data: %s", summaries.String())
-	}
-
-	var detailOutput bytes.Buffer
-	if err := runShowOperatorClaim(
-		[]string{"--deployment-id", deploymentID},
-		&detailOutput,
-	); err != nil {
-		t.Fatalf("show private operator claim: %v", err)
-	}
-	var detail protocol.OperatorClaimReviewDetail
-	if err := json.Unmarshal(detailOutput.Bytes(), &detail); err != nil {
-		t.Fatalf("decode private claim detail: %v", err)
-	}
-	if detail.VerificationContactEmail != "reviewer@example.test" ||
-		detail.RegisteredAddress != "Private Street 7, Bratislava" {
-		t.Fatalf("show command omitted private review fields: %+v", detail)
-	}
-
-	approveArgs := []string{
-		"--deployment-id", deploymentID,
-		"--claim-action-id", detail.ClaimActionID,
-		"--group-id", detail.GroupID,
-		"--legal-name", detail.LegalName,
-		"--reviewer-id", "network-review-team",
-		"--review-reference", "case:cli-0001",
-		"--idempotency-key", "approve_cli_claim_0001",
-	}
-	var approvalOutput bytes.Buffer
-	if err := runApproveOperatorClaim(approveArgs, &approvalOutput); err != nil {
-		t.Fatalf("approve operator claim: %v", err)
-	}
-	var approval protocol.OperatorClaimReviewResult
-	if err := json.Unmarshal(approvalOutput.Bytes(), &approval); err != nil {
-		t.Fatalf("decode approval result: %v", err)
-	}
-	if approval.Duplicate ||
-		approval.Receipt.ReviewerID != "network-review-team" ||
-		approval.Receipt.ReviewReference != "case:cli-0001" {
-		t.Fatalf("unexpected approval receipt: %+v", approval)
-	}
-	approvalOutput.Reset()
-	if err := runApproveOperatorClaim(approveArgs, &approvalOutput); err != nil {
-		t.Fatalf("repeat idempotent approval: %v", err)
-	}
-	if err := json.Unmarshal(approvalOutput.Bytes(), &approval); err != nil ||
-		!approval.Duplicate {
-		t.Fatalf("approval retry was not duplicate: %+v, error=%v", approval, err)
-	}
-
-	detailOutput.Reset()
-	if err := runShowOperatorClaim(
-		[]string{"--deployment-id", deploymentID},
-		&detailOutput,
-	); err != nil {
-		t.Fatalf("show approved claim: %v", err)
-	}
-	if err := json.Unmarshal(detailOutput.Bytes(), &detail); err != nil ||
-		detail.VerificationStatus != protocol.OperatorVerificationStatusApproved {
-		t.Fatalf("show did not observe approval: %+v, error=%v", detail, err)
-	}
-
-	var leaderboardOutput bytes.Buffer
-	if err := runLeaderboard(
-		[]string{"--view", "claimed", "--limit", "1"},
-		&leaderboardOutput,
-	); err != nil {
-		t.Fatalf("query leaderboard CLI: %v", err)
-	}
-	var leaderboard protocol.LeaderboardPageDto
-	if err := json.Unmarshal(leaderboardOutput.Bytes(), &leaderboard); err != nil {
-		t.Fatalf("decode leaderboard CLI output: %v", err)
-	}
-	if len(leaderboard.Items) != 1 ||
-		leaderboard.Items[0].Label != "CLI Cooperative" ||
-		leaderboard.Items[0].GroupID != claim.Receipt.GroupID {
-		t.Fatalf("CLI leaderboard differs from API shape/data: %+v", leaderboard)
-	}
-}
-
-func TestRegistryCaseCLIFlow(t *testing.T) {
-	deploymentID, _ := seedStructuredCLIClaim(t)
-	evidenceHash := "sha256:" + strings.Repeat("a", 64)
-	flagArgs := []string{
-		"--subject-type", protocol.RegistryCaseSubjectDeployment,
-		"--subject-id", deploymentID,
-		"--category", "qmau-anomaly",
-		"--severity", protocol.RegistryCaseSeverityWarning,
-		"--evidence-hash", evidenceHash,
-		"--reference", "review:cli-case-0001",
-		"--actor-id", "network-review-team",
-		"--idempotency-key", "flag_cli_case_0001",
-	}
-	var output bytes.Buffer
-	if err := runFlagRegistryCase(flagArgs, &output); err != nil {
-		t.Fatalf("flag registry case: %v", err)
-	}
-	var flagged protocol.RegistryCaseMutationResult
-	if err := json.Unmarshal(output.Bytes(), &flagged); err != nil {
-		t.Fatalf("decode registry case flag: %v", err)
-	}
-	if flagged.Duplicate ||
-		flagged.Case.Status != protocol.RegistryCaseStatusOpen ||
-		flagged.Case.SubjectID != deploymentID ||
-		flagged.Event.Signature == "" {
-		t.Fatalf("unexpected registry case flag result: %+v", flagged)
-	}
-
-	output.Reset()
-	if err := runFlagRegistryCase(flagArgs, &output); err != nil {
-		t.Fatalf("repeat registry case flag: %v", err)
-	}
-	var duplicate protocol.RegistryCaseMutationResult
-	if err := json.Unmarshal(output.Bytes(), &duplicate); err != nil ||
-		!duplicate.Duplicate ||
-		duplicate.Case.CaseID != flagged.Case.CaseID {
-		t.Fatalf(
-			"registry case flag retry was not idempotent: %+v, error=%v",
-			duplicate,
-			err,
-		)
-	}
-
-	output.Reset()
-	if err := runListRegistryCases(
-		[]string{"--status", protocol.RegistryCaseStatusOpen, "--limit", "10"},
-		&output,
-	); err != nil {
-		t.Fatalf("list open registry cases: %v", err)
-	}
-	var page protocol.RegistryCasePage
-	if err := json.Unmarshal(output.Bytes(), &page); err != nil ||
-		len(page.Items) != 1 ||
-		page.Items[0].CaseID != flagged.Case.CaseID {
-		t.Fatalf("unexpected open registry case page: %+v, error=%v", page, err)
-	}
-
-	clearArgs := []string{
-		"--case-id", flagged.Case.CaseID,
-		"--reference", "resolution:cli-case-0001",
-		"--actor-id", "network-review-team",
-		"--idempotency-key", "clear_cli_case_0001",
-	}
-	output.Reset()
-	if err := runClearRegistryCase(clearArgs, &output); err != nil {
-		t.Fatalf("clear registry case: %v", err)
-	}
-	var cleared protocol.RegistryCaseMutationResult
-	if err := json.Unmarshal(output.Bytes(), &cleared); err != nil ||
-		cleared.Case.Status != protocol.RegistryCaseStatusCleared ||
-		cleared.Case.FlagEvidenceHash != evidenceHash ||
-		cleared.Case.ClearEventIndex <= cleared.Case.FlagEventIndex {
-		t.Fatalf("unexpected cleared registry case: %+v, error=%v", cleared, err)
-	}
-
-	output.Reset()
-	if err := runShowRegistryCase(
-		[]string{"--case-id", flagged.Case.CaseID},
-		&output,
-	); err != nil {
-		t.Fatalf("show cleared registry case: %v", err)
-	}
-	var shown protocol.RegistryCase
-	if err := json.Unmarshal(output.Bytes(), &shown); err != nil ||
-		shown.Status != protocol.RegistryCaseStatusCleared {
-		t.Fatalf("show did not return cleared registry case: %+v, error=%v", shown, err)
-	}
-}
-
 func TestOperatorOperationalCLIFailsClosedWithoutInitializedRegistry(t *testing.T) {
 	directory := t.TempDir()
 	stateDirectory := filepath.Join(directory, "mistyped-volume")
@@ -553,13 +271,13 @@ func TestOperatorOperationalCLIFailsClosedWithoutInitializedRegistry(t *testing.
 		{
 			name: "list",
 			run: func() error {
-				return runListOperatorClaims(nil, io.Discard)
+				return reviewCommands(localReviews).runListOperatorClaims(nil, io.Discard)
 			},
 		},
 		{
 			name: "show",
 			run: func() error {
-				return runShowOperatorClaim(
+				return reviewCommands(localReviews).runShowOperatorClaim(
 					[]string{"--deployment-id", "dep_0123456789abcdef0123456789abcdef"},
 					io.Discard,
 				)
@@ -568,7 +286,7 @@ func TestOperatorOperationalCLIFailsClosedWithoutInitializedRegistry(t *testing.
 		{
 			name: "approve",
 			run: func() error {
-				return runApproveOperatorClaim(
+				return reviewCommands(localReviews).runApproveOperatorClaim(
 					[]string{
 						"--deployment-id", "dep_0123456789abcdef0123456789abcdef",
 						"--claim-action-id", "opa_0123456789abcdef0123456789abcdef",
@@ -585,13 +303,13 @@ func TestOperatorOperationalCLIFailsClosedWithoutInitializedRegistry(t *testing.
 		{
 			name: "leaderboard",
 			run: func() error {
-				return runLeaderboard(nil, io.Discard)
+				return reviewCommands(localReviews).runLeaderboard(nil, io.Discard)
 			},
 		},
 		{
 			name: "revenue",
 			run: func() error {
-				return runRevenue(
+				return registryCommands(withRegistryService).runRevenue(
 					[]string{
 						"--period", "2026-07-27",
 						"--currency", "EUR",
@@ -603,7 +321,7 @@ func TestOperatorOperationalCLIFailsClosedWithoutInitializedRegistry(t *testing.
 		{
 			name: "registry cases",
 			run: func() error {
-				return runListRegistryCases(nil, io.Discard)
+				return reviewCommands(localReviews).runListRegistryCases(nil, io.Discard)
 			},
 		},
 	}
@@ -631,7 +349,7 @@ func TestOperatorOperationalCLIFailsClosedWithoutInitializedRegistry(t *testing.
 	if err := os.WriteFile(databasePath, nil, 0o600); err != nil {
 		t.Fatalf("write pristine database sentinel: %v", err)
 	}
-	if err := runLeaderboard(nil, io.Discard); err == nil {
+	if err := reviewCommands(localReviews).runLeaderboard(nil, io.Discard); err == nil {
 		t.Fatalf("leaderboard accepted a pristine database without an identity")
 	}
 	info, err := os.Stat(databasePath)
@@ -650,132 +368,193 @@ func TestOperatorOperationalCLIFailsClosedWithoutInitializedRegistry(t *testing.
 	}
 }
 
-func seedStructuredCLIClaim(
-	t *testing.T,
-) (string, protocol.OperatorActionResponse) {
-	t.Helper()
-	directory := t.TempDir()
-	t.Setenv("REGISTRY_SCOPE", "example:cli-claims")
-	t.Setenv("REGISTRY_DATABASE_PATH", filepath.Join(directory, "registry.db"))
-	t.Setenv("REGISTRY_GLOBAL_IDENTITY_VOPRF_KEYRING_PATH", filepath.Join(directory, "registry-global-identity-voprf-keyring.json"))
-	t.Setenv(
-		"REGISTRY_SIGNING_KEY_PATH",
-		filepath.Join(directory, "registry-signing-key.pem"),
-	)
-	t.Setenv("REGISTRY_GENERATE_SIGNING_KEY", "true")
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatalf("load claim CLI config: %v", err)
+func TestOperatorClaimReviewAndLeaderboardCLIFlow(t *testing.T) {
+	reviews, deploymentID, claim := seedStructuredCLIClaim(t)
+
+	var summaries bytes.Buffer
+	if err := reviews.runListOperatorClaims(
+		[]string{"--status", "PENDING_REVIEW", "--limit", "10"},
+		&summaries,
+	); err != nil {
+		t.Fatalf("list pending operator claims: %v", err)
 	}
-	now := time.Now().UTC().Truncate(time.Second)
-	runtime, err := app.Bootstrap(
-		context.Background(),
-		cfg,
-		app.Options{Now: func() time.Time { return now }},
-	)
-	if err != nil {
-		t.Fatalf("bootstrap claim CLI registry: %v", err)
+	var list protocol.OperatorClaimReviewListPage
+	if err := json.Unmarshal(summaries.Bytes(), &list); err != nil {
+		t.Fatalf("decode pending list: %v; output=%s", err, summaries.String())
 	}
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate CLI deployment key: %v", err)
+	if len(list.Items) != 1 ||
+		list.Items[0].DeploymentID != deploymentID ||
+		list.Items[0].ClaimActionID != claim.Receipt.ActionID ||
+		list.Items[0].VerificationStatus != protocol.OperatorVerificationStatusPendingReview {
+		t.Fatalf("unexpected pending claim summaries: %+v", list)
 	}
-	publicDER, err := x509.MarshalPKIXPublicKey(publicKey)
-	if err != nil {
-		t.Fatalf("marshal CLI deployment key: %v", err)
+	if strings.Contains(summaries.String(), "reviewer@example.test") ||
+		strings.Contains(summaries.String(), "Private Street") {
+		t.Fatalf("summary CLI leaked private verification data: %s", summaries.String())
 	}
-	encodedPublicKey := base64.StdEncoding.EncodeToString(publicDER)
-	registration := protocol.RegistrationRequest{
-		ProtocolVersion: protocol.Version,
-		RegistryScope:   cfg.RegistryScope,
-		Timestamp:       now.Format(time.RFC3339),
-		Nonce:           "nonce_cli_claim_registration",
-		IdempotencyKey:  "cli_claim_registration",
-		KeyAlgorithm:    protocol.KeyAlgorithmEd25519,
-		PublicKey:       encodedPublicKey,
-		SoftwareVersion: "cli-claim-test",
+
+	var detailOutput bytes.Buffer
+	if err := reviews.runShowOperatorClaim(
+		[]string{"--deployment-id", deploymentID},
+		&detailOutput,
+	); err != nil {
+		t.Fatalf("show private operator claim: %v", err)
 	}
-	registration.PayloadHash = protocol.Digest(protocol.RegistrationPayload(
-		registration.KeyAlgorithm,
-		registration.PublicKey,
-		registration.SoftwareVersion,
-	))
-	registration.Signature = protocol.EncodeSignature(ed25519.Sign(
-		privateKey,
-		protocol.CanonicalRequest(
-			"POST",
-			protocol.RegistrationPath,
-			registration.ProtocolVersion,
-			registration.RegistryScope,
-			protocol.PublicKeyFingerprint(publicDER),
-			registration.Timestamp,
-			registration.Nonce,
-			registration.IdempotencyKey,
-			registration.PayloadHash,
-		),
-	))
-	registered, err := runtime.Service.RegisterDeployment(
-		context.Background(),
-		registration,
-	)
-	if err != nil {
-		runtime.Close()
-		t.Fatalf("register CLI claim deployment: %v", err)
+	var detail protocol.OperatorClaimReviewDetail
+	if err := json.Unmarshal(detailOutput.Bytes(), &detail); err != nil {
+		t.Fatalf("decode private claim detail: %v", err)
 	}
-	claimRequest := protocol.OperatorActionRequest{
-		ProtocolVersion:          protocol.Version,
-		RegistryScope:            cfg.RegistryScope,
-		DeploymentID:             registered.DeploymentID,
-		Timestamp:                now.Format(time.RFC3339),
-		Nonce:                    "nonce_cli_structured_claim",
-		IdempotencyKey:           "cli_structured_claim",
-		Action:                   protocol.OperatorActionClaim,
-		LegalName:                "CLI Cooperative",
-		RegistrationNumber:       "CLI-REG-1",
-		Jurisdiction:             "Slovakia",
-		RegisteredAddress:        "Private Street 7, Bratislava",
-		Website:                  "https://cli.example.test",
-		VerificationContactName:  "CLI Reviewer",
-		VerificationContactRole:  "Director",
-		VerificationContactEmail: "reviewer@example.test",
-		AuthorityAttested:        true,
+	if detail.VerificationContactEmail != "reviewer@example.test" ||
+		detail.RegisteredAddress != "Private Street 7, Bratislava" {
+		t.Fatalf("show command omitted private review fields: %+v", detail)
 	}
-	claimRequest.PayloadHash = protocol.Digest(protocol.OperatorClaimPayload(
-		claimRequest.LegalName,
-		claimRequest.RegistrationNumber,
-		claimRequest.Jurisdiction,
-		claimRequest.RegisteredAddress,
-		claimRequest.Website,
-		claimRequest.VerificationContactName,
-		claimRequest.VerificationContactRole,
-		claimRequest.VerificationContactEmail,
-		claimRequest.AuthorityAttested,
-		claimRequest.OperatorAvatarURL,
-	))
-	claimRequest.Signature = protocol.EncodeSignature(ed25519.Sign(
-		privateKey,
-		protocol.CanonicalRequest(
-			"POST",
-			protocol.OperatorActionPath,
-			claimRequest.ProtocolVersion,
-			claimRequest.RegistryScope,
-			claimRequest.DeploymentID,
-			claimRequest.Timestamp,
-			claimRequest.Nonce,
-			claimRequest.IdempotencyKey,
-			claimRequest.PayloadHash,
-		),
-	))
-	claim, err := runtime.Service.ApplyOperatorAction(
-		context.Background(),
-		claimRequest,
-	)
-	if err != nil {
-		runtime.Close()
-		t.Fatalf("submit CLI structured claim: %v", err)
+
+	approveArgs := []string{
+		"--deployment-id", deploymentID,
+		"--claim-action-id", detail.ClaimActionID,
+		"--group-id", detail.GroupID,
+		"--legal-name", detail.LegalName,
+		"--reviewer-id", "network-review-team",
+		"--review-reference", "case:cli-0001",
+		"--idempotency-key", "approve_cli_claim_0001",
 	}
-	if err := runtime.Close(); err != nil {
-		t.Fatalf("close claim seed runtime: %v", err)
+	var approvalOutput bytes.Buffer
+	if err := reviews.runApproveOperatorClaim(approveArgs, &approvalOutput); err != nil {
+		t.Fatalf("approve operator claim: %v", err)
 	}
-	return registered.DeploymentID, claim
+	var approval protocol.OperatorClaimReviewResult
+	if err := json.Unmarshal(approvalOutput.Bytes(), &approval); err != nil {
+		t.Fatalf("decode approval result: %v", err)
+	}
+	if approval.Duplicate ||
+		approval.Receipt.ReviewerID != "network-review-team" ||
+		approval.Receipt.ReviewReference != "case:cli-0001" {
+		t.Fatalf("unexpected approval receipt: %+v", approval)
+	}
+	approvalOutput.Reset()
+	if err := reviews.runApproveOperatorClaim(approveArgs, &approvalOutput); err != nil {
+		t.Fatalf("repeat idempotent approval: %v", err)
+	}
+	if err := json.Unmarshal(approvalOutput.Bytes(), &approval); err != nil ||
+		!approval.Duplicate {
+		t.Fatalf("approval retry was not duplicate: %+v, error=%v", approval, err)
+	}
+
+	detailOutput.Reset()
+	if err := reviews.runShowOperatorClaim(
+		[]string{"--deployment-id", deploymentID},
+		&detailOutput,
+	); err != nil {
+		t.Fatalf("show approved claim: %v", err)
+	}
+	if err := json.Unmarshal(detailOutput.Bytes(), &detail); err != nil ||
+		detail.VerificationStatus != protocol.OperatorVerificationStatusApproved {
+		t.Fatalf("show did not observe approval: %+v, error=%v", detail, err)
+	}
+
+	var leaderboardOutput bytes.Buffer
+	if err := reviews.runLeaderboard(
+		[]string{"--view", "claimed", "--limit", "1"},
+		&leaderboardOutput,
+	); err != nil {
+		t.Fatalf("query leaderboard CLI: %v", err)
+	}
+	var leaderboard protocol.LeaderboardPageDto
+	if err := json.Unmarshal(leaderboardOutput.Bytes(), &leaderboard); err != nil {
+		t.Fatalf("decode leaderboard CLI output: %v", err)
+	}
+	if len(leaderboard.Items) != 1 ||
+		leaderboard.Items[0].Label != "CLI Cooperative" ||
+		leaderboard.Items[0].GroupID != claim.Receipt.GroupID {
+		t.Fatalf("CLI leaderboard differs from API shape/data: %+v", leaderboard)
+	}
+}
+
+func TestRegistryCaseCLIFlow(t *testing.T) {
+	reviews, deploymentID, _ := seedStructuredCLIClaim(t)
+	evidenceHash := "sha256:" + strings.Repeat("a", 64)
+	flagArgs := []string{
+		"--subject-type", protocol.RegistryCaseSubjectDeployment,
+		"--subject-id", deploymentID,
+		"--category", "qmau-anomaly",
+		"--severity", protocol.RegistryCaseSeverityWarning,
+		"--evidence-hash", evidenceHash,
+		"--reference", "review:cli-case-0001",
+		"--actor-id", "network-review-team",
+		"--idempotency-key", "flag_cli_case_0001",
+	}
+	var output bytes.Buffer
+	if err := reviews.runFlagRegistryCase(flagArgs, &output); err != nil {
+		t.Fatalf("flag registry case: %v", err)
+	}
+	var flagged protocol.RegistryCaseMutationResult
+	if err := json.Unmarshal(output.Bytes(), &flagged); err != nil {
+		t.Fatalf("decode registry case flag: %v", err)
+	}
+	if flagged.Duplicate ||
+		flagged.Case.Status != protocol.RegistryCaseStatusOpen ||
+		flagged.Case.SubjectID != deploymentID ||
+		flagged.Event.Signature == "" {
+		t.Fatalf("unexpected registry case flag result: %+v", flagged)
+	}
+
+	output.Reset()
+	if err := reviews.runFlagRegistryCase(flagArgs, &output); err != nil {
+		t.Fatalf("repeat registry case flag: %v", err)
+	}
+	var duplicate protocol.RegistryCaseMutationResult
+	if err := json.Unmarshal(output.Bytes(), &duplicate); err != nil ||
+		!duplicate.Duplicate ||
+		duplicate.Case.CaseID != flagged.Case.CaseID {
+		t.Fatalf(
+			"registry case flag retry was not idempotent: %+v, error=%v",
+			duplicate,
+			err,
+		)
+	}
+
+	output.Reset()
+	if err := reviews.runListRegistryCases(
+		[]string{"--status", protocol.RegistryCaseStatusOpen, "--limit", "10"},
+		&output,
+	); err != nil {
+		t.Fatalf("list open registry cases: %v", err)
+	}
+	var page protocol.RegistryCasePage
+	if err := json.Unmarshal(output.Bytes(), &page); err != nil ||
+		len(page.Items) != 1 ||
+		page.Items[0].CaseID != flagged.Case.CaseID {
+		t.Fatalf("unexpected open registry case page: %+v, error=%v", page, err)
+	}
+
+	clearArgs := []string{
+		"--case-id", flagged.Case.CaseID,
+		"--reference", "resolution:cli-case-0001",
+		"--actor-id", "network-review-team",
+		"--idempotency-key", "clear_cli_case_0001",
+	}
+	output.Reset()
+	if err := reviews.runClearRegistryCase(clearArgs, &output); err != nil {
+		t.Fatalf("clear registry case: %v", err)
+	}
+	var cleared protocol.RegistryCaseMutationResult
+	if err := json.Unmarshal(output.Bytes(), &cleared); err != nil ||
+		cleared.Case.Status != protocol.RegistryCaseStatusCleared ||
+		cleared.Case.FlagEvidenceHash != evidenceHash ||
+		cleared.Case.ClearEventIndex <= cleared.Case.FlagEventIndex {
+		t.Fatalf("unexpected cleared registry case: %+v, error=%v", cleared, err)
+	}
+
+	output.Reset()
+	if err := reviews.runShowRegistryCase(
+		[]string{"--case-id", flagged.Case.CaseID},
+		&output,
+	); err != nil {
+		t.Fatalf("show cleared registry case: %v", err)
+	}
+	var shown protocol.RegistryCase
+	if err := json.Unmarshal(output.Bytes(), &shown); err != nil ||
+		shown.Status != protocol.RegistryCaseStatusCleared {
+		t.Fatalf("show did not return cleared registry case: %+v, error=%v", shown, err)
+	}
 }

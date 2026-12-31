@@ -353,6 +353,13 @@ An exact idempotent retry returns the originally signed chunk receipt,
 including a retry after the final response was lost or after key rotation;
 rotation cannot turn a committed success into an ambiguous failure.
 
+A later unlink or correction preserves previously signed receipts. The audit
+checks completed batches against the submitting deployment and the link history
+through the completion event. A staged chunk has no event index of its own.
+Its signed acceptance time bounds the history check at one-second precision,
+so an unlink in the same second can follow that receipt. Completing a submission
+still requires every commitment to be effective at completion.
+
 ## Aggregate query
 
 ```text

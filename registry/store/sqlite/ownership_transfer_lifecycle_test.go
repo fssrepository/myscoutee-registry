@@ -62,6 +62,10 @@ func TestOwnershipTransferLifecycle(t *testing.T) {
 	if _, err := s.OwnershipTransfer(ctx, prepare.CandidateTransferID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("failed prepare left a record: %v", err)
 	}
+	checkInsertRollback(t, s, func() (bool, error) {
+		_, _, dup, err := s.PrepareOwnershipTransfer(ctx, prepare, f.signTransfer)
+		return dup, err
+	}, "ownership_transfers", "ownership_transfer_events", "ownership_transfer_state_rows")
 	first, prepared, dup, err := s.PrepareOwnershipTransfer(ctx, prepare, f.signTransfer)
 	if err != nil || dup || first.EventIndex != 1 || prepared.Status != "prepared" || prepared.Membership != nil {
 		t.Fatalf("prepare: %q, duplicate %v, %v", prepared.Status, dup, err)
@@ -82,6 +86,10 @@ func TestOwnershipTransferLifecycle(t *testing.T) {
 	if _, _, _, err := s.AppendOwnershipTransferEvent(ctx, complete, offline); !errors.Is(err, fail) {
 		t.Fatalf("complete: %v", err)
 	}
+	checkInsertRollback(t, s, func() (bool, error) {
+		_, _, dup, err := s.AppendOwnershipTransferEvent(ctx, complete, f.signTransfer)
+		return dup, err
+	}, "ownership_transfer_events", "ownership_transfer_state_rows", "ownership_transfer_memberships")
 	if got, err := s.OwnershipTransfer(ctx, prepare.CandidateTransferID); err != nil || !reflect.DeepEqual(got, approved) {
 		t.Fatalf("failed completion changed state: %v", err)
 	}

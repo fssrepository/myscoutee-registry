@@ -1,6 +1,9 @@
 package protocol
 
-import "strconv"
+import (
+	"strconv"
+	"time"
+)
 
 const (
 	RevenueBatchPath = "/v1/revenue/batches"
@@ -228,4 +231,21 @@ var iso4217FractionDigits = map[string]int64{
 	"XAF": 0, "XCD": 2, "XCG": 2, "XOF": 0, "XPF": 0,
 	"YER": 2,
 	"ZAR": 2, "ZMW": 2, "ZWG": 2,
+}
+
+// ValidAmounts checks net-captured-revenue-v1 for both submission and replay.
+// Bound captured and refunded before subtracting. The resulting net, basis
+// and commission are then bounded by the captured amount.
+func (c RevenueCurrency) ValidAmounts() bool {
+	return c.CapturedMinor >= 0 && c.CapturedMinor <= MaximumRevenueMinor &&
+		c.RefundedMinor >= 0 && c.RefundedMinor <= c.CapturedMinor &&
+		c.NetMinor == c.CapturedMinor-c.RefundedMinor &&
+		c.CommissionBasisMinor == c.NetMinor &&
+		c.EstimatedCommissionMinor == RevenueCommissionMinor(c.CommissionBasisMinor) &&
+		c.PaymentCount >= 0 && c.PaymentCount <= MaximumRevenuePaymentCount
+}
+
+func ValidRevenuePeriod(value string) bool {
+	_, err := time.Parse(time.DateOnly, value)
+	return err == nil
 }

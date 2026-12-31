@@ -10,7 +10,7 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 )
 
-func runFreezeExitReview(args []string, stdout io.Writer) error {
+func (commands registryCommands) runFreezeExitReview(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("freeze-exit-review", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	recordDate := flags.String(
@@ -76,7 +76,7 @@ func runFreezeExitReview(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("freeze-exit-review requires every documented non-optional argument")
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -101,7 +101,7 @@ func runFreezeExitReview(args []string, stdout io.Writer) error {
 	})
 }
 
-func runDecideExitReview(args []string, stdout io.Writer) error {
+func (commands registryCommands) runDecideExitReview(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("decide-exit-review", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	reviewID := flags.String("review-id", "", "exact frozen exit review ID")
@@ -150,7 +150,7 @@ func runDecideExitReview(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("decide-exit-review requires every documented non-optional argument")
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -175,8 +175,8 @@ func runDecideExitReview(args []string, stdout io.Writer) error {
 	})
 }
 
-func runDisputeExitReview(args []string, stdout io.Writer) error {
-	return runExitReviewStateChange(
+func (commands registryCommands) runDisputeExitReview(args []string, stdout io.Writer) error {
+	return commands.runExitReviewStateChange(
 		"dispute-exit-review",
 		args,
 		stdout,
@@ -190,8 +190,8 @@ func runDisputeExitReview(args []string, stdout io.Writer) error {
 	)
 }
 
-func runWithdrawExitReview(args []string, stdout io.Writer) error {
-	return runExitReviewStateChange(
+func (commands registryCommands) runWithdrawExitReview(args []string, stdout io.Writer) error {
+	return commands.runExitReviewStateChange(
 		"withdraw-exit-review",
 		args,
 		stdout,
@@ -205,7 +205,7 @@ func runWithdrawExitReview(args []string, stdout io.Writer) error {
 	)
 }
 
-func runExitReviewStateChange(
+func (commands registryCommands) runExitReviewStateChange(
 	command string,
 	args []string,
 	stdout io.Writer,
@@ -269,7 +269,7 @@ func runExitReviewStateChange(
 		ReasonCode:     *reasonCode,
 		IdempotencyKey: *idempotencyKey,
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -281,7 +281,7 @@ func runExitReviewStateChange(
 	})
 }
 
-func runListExitReviews(args []string, stdout io.Writer) error {
+func (commands registryCommands) runListExitReviews(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("list-exit-reviews", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	status := flags.String(
@@ -310,7 +310,7 @@ func runListExitReviews(args []string, stdout io.Writer) error {
 	if err != nil || help {
 		return err
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -327,7 +327,7 @@ func runListExitReviews(args []string, stdout io.Writer) error {
 	})
 }
 
-func runShowExitReview(args []string, stdout io.Writer) error {
+func (commands registryCommands) runShowExitReview(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("show-exit-review", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	reviewID := flags.String("review-id", "", "exact frozen exit review ID")
@@ -346,7 +346,7 @@ func runShowExitReview(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("show-exit-review requires --review-id")
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {

@@ -12,9 +12,7 @@ import (
 )
 
 var (
-	revenuePeriodPattern  = regexp.MustCompile(`^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$`)
 	revenueBatchIDPattern = regexp.MustCompile(`^revbatch_[0-9a-f]{32}$`)
-	currencyCodePattern   = regexp.MustCompile(`^[A-Z]{3}$`)
 )
 
 func (registry *Service) SubmitRevenueBatch(
@@ -64,7 +62,7 @@ func (registry *Service) SubmitRevenueBatch(
 		}
 		return protocol.RevenueBatchResponse{}, err
 	}
-	deploymentPublicKey, err := parseStoredPublicKey(deployment.PublicKeyDER)
+	deploymentPublicKey, err := protocol.ParsePublicKeyDER(deployment.PublicKeyDER)
 	if err != nil {
 		return protocol.RevenueBatchResponse{}, fmt.Errorf(
 			"%w: %v",
@@ -205,8 +203,7 @@ func validateRevenueRequest(request protocol.RevenueBatchRequest) error {
 			"kind must be daily-revenue",
 		)
 	}
-	if _, err := time.Parse("2006-01-02", request.Period); err != nil ||
-		!revenuePeriodPattern.MatchString(request.Period) {
+	if !protocol.ValidRevenuePeriod(request.Period) {
 		return requestError(
 			"invalid_revenue_batch",
 			"period must be a valid UTC calendar date in YYYY-MM-DD form",
@@ -260,8 +257,7 @@ func validateRevenueRequest(request protocol.RevenueBatchRequest) error {
 		expectedFractionDigits, supportedCurrency := protocol.ISO4217FractionDigits(
 			currency.CurrencyCode,
 		)
-		if !currencyCodePattern.MatchString(currency.CurrencyCode) ||
-			!supportedCurrency {
+		if !supportedCurrency {
 			return requestError(
 				"invalid_revenue_batch",
 				"currency_code must be a supported uppercase ISO-4217 settlement currency",
@@ -280,21 +276,7 @@ func validateRevenueRequest(request protocol.RevenueBatchRequest) error {
 				"fraction_digits does not match the ISO-4217 currency exponent",
 			)
 		}
-		if currency.CapturedMinor < 0 ||
-			currency.CapturedMinor > protocol.MaximumRevenueMinor ||
-			currency.RefundedMinor < 0 ||
-			currency.RefundedMinor > protocol.MaximumRevenueMinor ||
-			currency.RefundedMinor > currency.CapturedMinor ||
-			currency.NetMinor != currency.CapturedMinor-currency.RefundedMinor ||
-			currency.NetMinor > protocol.MaximumRevenueMinor ||
-			currency.CommissionBasisMinor != currency.NetMinor ||
-			currency.CommissionBasisMinor > protocol.MaximumRevenueMinor ||
-			currency.EstimatedCommissionMinor != revenueCommission(
-				currency.CommissionBasisMinor,
-			) ||
-			currency.EstimatedCommissionMinor > protocol.MaximumRevenueMinor ||
-			currency.PaymentCount < 0 ||
-			currency.PaymentCount > protocol.MaximumRevenuePaymentCount {
+		if !currency.ValidAmounts() {
 			return requestError(
 				"invalid_revenue_batch",
 				"currency aggregate does not satisfy net-captured-revenue-v1",
@@ -302,10 +284,6 @@ func validateRevenueRequest(request protocol.RevenueBatchRequest) error {
 		}
 	}
 	return nil
-}
-
-func revenueCommission(netMinor int64) int64 {
-	return protocol.RevenueCommissionMinor(netMinor)
 }
 
 func (registry *Service) RevenueReceipt(
@@ -338,8 +316,7 @@ func (registry *Service) RevenueSummary(
 	deploymentID string,
 	groupID string,
 ) (protocol.RevenueSummary, error) {
-	if _, err := time.Parse("2006-01-02", period); err != nil ||
-		!revenuePeriodPattern.MatchString(period) {
+	if !protocol.ValidRevenuePeriod(period) {
 		return protocol.RevenueSummary{}, requestError(
 			"invalid_request",
 			"period must be a valid UTC calendar date in YYYY-MM-DD form",
@@ -348,7 +325,7 @@ func (registry *Service) RevenueSummary(
 	fractionDigits, supportedCurrency := protocol.ISO4217FractionDigits(
 		currencyCode,
 	)
-	if !currencyCodePattern.MatchString(currencyCode) || !supportedCurrency {
+	if !supportedCurrency {
 		return protocol.RevenueSummary{}, requestError(
 			"invalid_request",
 			"currency must be one supported uppercase ISO-4217 settlement code",

@@ -2,13 +2,12 @@ package service
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -240,7 +239,7 @@ func (registry *Service) SubmitBatch(
 		}
 		return protocol.BatchResponse{}, err
 	}
-	deploymentPublicKey, err := parseStoredPublicKey(deployment.PublicKeyDER)
+	deploymentPublicKey, err := protocol.ParsePublicKeyDER(deployment.PublicKeyDER)
 	if err != nil {
 		return protocol.BatchResponse{}, fmt.Errorf("%w: %v", store.ErrInconsistentState, err)
 	}
@@ -455,7 +454,7 @@ func (registry *Service) Identity(ctx context.Context) (protocol.RegistryIdentit
 
 func (registry *Service) Checkpoint(ctx context.Context, date string) (protocol.Checkpoint, error) {
 	checkpointDay, err := time.Parse("2006-01-02", date)
-	if err != nil || checkpointDay.Format("2006-01-02") != date {
+	if err != nil {
 		return protocol.Checkpoint{}, requestError("invalid_request", "checkpoint date must use YYYY-MM-DD")
 	}
 	if !checkpointDay.Before(dayStart(registry.canonicalNow())) {
@@ -794,6 +793,44 @@ func (registry *Service) checkpointResponse(record store.CheckpointRecord) proto
 	return checkpoint
 }
 
+func validUTCTimestamp(value string) bool {
+	if !strings.HasSuffix(value, "Z") ||
+		protocol.HasCanonicalLineBreak(value) {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, value)
+	return err == nil
+}
+
+func validateSafeHTTPSURL(name, value string, requireDeb bool) error {
+	if len(value) < 1 || len(value) > 2048 ||
+		protocol.HasCanonicalLineBreak(value) {
+		return requestError("invalid_request", name+" is malformed")
+	}
+	// ParseRequestURI treats a literal # as path or query data. The publication
+	// contract forbids fragment delimiters, including a trailing empty one.
+	parsed, err := url.ParseRequestURI(value)
+	if err != nil ||
+		parsed.Scheme != "https" ||
+		parsed.Opaque != "" ||
+		parsed.Host == "" ||
+		parsed.Hostname() == "" ||
+		parsed.User != nil ||
+		strings.ContainsRune(value, '#') {
+		return requestError(
+			"invalid_request",
+			name+" must be an absolute HTTPS URL without credentials or a fragment",
+		)
+	}
+	if requireDeb && !strings.HasSuffix(strings.ToLower(parsed.Path), ".deb") {
+		return requestError(
+			"invalid_request",
+			name+" must identify a Debian .deb package",
+		)
+	}
+	return nil
+}
+
 func (registry *Service) validateTimestamp(value string) (time.Time, error) {
 	if protocol.HasCanonicalLineBreak(value) {
 		return time.Time{}, requestError("invalid_timestamp", "timestamp must not contain a line break")
@@ -833,18 +870,6 @@ func validateCanonicalText(name, value string, minimum, maximum int) error {
 		return requestError("invalid_request", name+" is not a valid canonical value")
 	}
 	return nil
-}
-
-func parseStoredPublicKey(der []byte) (ed25519.PublicKey, error) {
-	parsed, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return nil, err
-	}
-	publicKey, ok := parsed.(ed25519.PublicKey)
-	if !ok || len(publicKey) != ed25519.PublicKeySize {
-		return nil, errors.New("stored deployment key is not Ed25519")
-	}
-	return publicKey, nil
 }
 
 func mapStoreError(err error) error {
@@ -905,9 +930,7 @@ func mapStoreError(err error) error {
 
 func randomID(prefix string) (string, error) {
 	randomBytes := make([]byte, 16)
-	if _, err := rand.Read(randomBytes); err != nil {
-		return "", err
-	}
+	rand.Read(randomBytes)
 	return prefix + hex.EncodeToString(randomBytes), nil
 }
 

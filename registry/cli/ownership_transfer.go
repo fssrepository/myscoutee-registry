@@ -10,7 +10,7 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/service"
 )
 
-func runPrepareOwnershipTransfer(args []string, stdout io.Writer) error {
+func (commands registryCommands) runPrepareOwnershipTransfer(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("prepare-ownership-transfer", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	exitReviewID := flags.String(
@@ -92,7 +92,7 @@ func runPrepareOwnershipTransfer(args []string, stdout io.Writer) error {
 			"prepare-ownership-transfer requires every documented non-optional argument",
 		)
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -118,7 +118,7 @@ func runPrepareOwnershipTransfer(args []string, stdout io.Writer) error {
 	})
 }
 
-func runDecideOwnershipTransfer(args []string, stdout io.Writer) error {
+func (commands registryCommands) runDecideOwnershipTransfer(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("decide-ownership-transfer", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	transferID := flags.String("transfer-id", "", "exact ownership transfer ID")
@@ -175,7 +175,7 @@ func runDecideOwnershipTransfer(args []string, stdout io.Writer) error {
 			"decide-ownership-transfer requires every documented non-optional argument",
 		)
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -199,8 +199,8 @@ func runDecideOwnershipTransfer(args []string, stdout io.Writer) error {
 	})
 }
 
-func runCancelOwnershipTransfer(args []string, stdout io.Writer) error {
-	return runOwnershipTransferStateChange(
+func (commands registryCommands) runCancelOwnershipTransfer(args []string, stdout io.Writer) error {
+	return commands.runOwnershipTransferStateChange(
 		"cancel-ownership-transfer",
 		true,
 		args,
@@ -215,8 +215,8 @@ func runCancelOwnershipTransfer(args []string, stdout io.Writer) error {
 	)
 }
 
-func runCompleteOwnershipTransfer(args []string, stdout io.Writer) error {
-	return runOwnershipTransferStateChange(
+func (commands registryCommands) runCompleteOwnershipTransfer(args []string, stdout io.Writer) error {
+	return commands.runOwnershipTransferStateChange(
 		"complete-ownership-transfer",
 		false,
 		args,
@@ -231,7 +231,7 @@ func runCompleteOwnershipTransfer(args []string, stdout io.Writer) error {
 	)
 }
 
-func runOwnershipTransferStateChange(
+func (commands registryCommands) runOwnershipTransferStateChange(
 	command string,
 	requireReason bool,
 	args []string,
@@ -312,7 +312,7 @@ func runOwnershipTransferStateChange(
 		ReasonCode:     *reasonCode,
 		IdempotencyKey: *idempotencyKey,
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -324,7 +324,7 @@ func runOwnershipTransferStateChange(
 	})
 }
 
-func runListOwnershipTransfers(args []string, stdout io.Writer) error {
+func (commands registryCommands) runListOwnershipTransfers(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("list-ownership-transfers", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	status := flags.String(
@@ -353,7 +353,7 @@ func runListOwnershipTransfers(args []string, stdout io.Writer) error {
 	if err != nil || help {
 		return err
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {
@@ -370,7 +370,7 @@ func runListOwnershipTransfers(args []string, stdout io.Writer) error {
 	})
 }
 
-func runShowOwnershipTransfer(args []string, stdout io.Writer) error {
+func (commands registryCommands) runShowOwnershipTransfer(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("show-ownership-transfer", flag.ContinueOnError)
 	flags.SetOutput(stdout)
 	transferID := flags.String("transfer-id", "", "exact ownership transfer ID")
@@ -389,7 +389,7 @@ func runShowOwnershipTransfer(args []string, stdout io.Writer) error {
 		flags.Usage()
 		return errors.New("show-ownership-transfer requires --transfer-id")
 	}
-	return withRegistryService(func(
+	return commands(func(
 		ctx context.Context,
 		registryService *service.Service,
 	) error {

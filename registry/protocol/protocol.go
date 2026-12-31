@@ -420,23 +420,45 @@ func ParsePublicKey(encoded string) (ed25519.PublicKey, []byte, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
 	}
-	parsed, err := x509.ParsePKIXPublicKey(der)
+	publicKey, err := ParsePublicKeyDER(der)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
+		return nil, nil, err
 	}
-	publicKey, ok := parsed.(ed25519.PublicKey)
-	if !ok || len(publicKey) != ed25519.PublicKeySize {
-		return nil, nil, ErrInvalidPublicKey
-	}
-	canonicalDER, err := x509.MarshalPKIXPublicKey(publicKey)
-	if err != nil || !bytes.Equal(canonicalDER, der) {
+	if !MatchesPublicKeyDER(publicKey, der) {
 		return nil, nil, ErrInvalidPublicKey
 	}
 	return publicKey, der, nil
 }
 
+// ParsePublicKeyDER reads a deployment key from its PKIX representation.
+// ParsePKIXPublicKey checks the Ed25519 key length before returning that type.
+func ParsePublicKeyDER(der []byte) (ed25519.PublicKey, error) {
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPublicKey, err)
+	}
+	key, ok := parsed.(ed25519.PublicKey)
+	if !ok {
+		return nil, ErrInvalidPublicKey
+	}
+	return key, nil
+}
+
+func marshalPublicKeyDER(publicKey ed25519.PublicKey) ([]byte, error) {
+	if len(publicKey) != ed25519.PublicKeySize {
+		return nil, ErrInvalidPublicKey
+	}
+	return x509.MarshalPKIXPublicKey(publicKey)
+}
+
+// MatchesPublicKeyDER requires the canonical PKIX encoding of the supplied Ed25519 key.
+func MatchesPublicKeyDER(publicKey ed25519.PublicKey, der []byte) bool {
+	canonical, err := marshalPublicKeyDER(publicKey)
+	return err == nil && bytes.Equal(canonical, der)
+}
+
 func EncodePublicKey(publicKey ed25519.PublicKey) (string, []byte, error) {
-	der, err := x509.MarshalPKIXPublicKey(publicKey)
+	der, err := marshalPublicKeyDER(publicKey)
 	if err != nil {
 		return "", nil, fmt.Errorf("marshal Ed25519 public key: %w", err)
 	}

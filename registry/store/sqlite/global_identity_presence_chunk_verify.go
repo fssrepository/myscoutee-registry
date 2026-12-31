@@ -88,15 +88,8 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceChunks(
 		submissionIDs = append(submissionIDs, submissionID)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return inconsistent(
 			"iterate global identity presence submission identifiers",
-			err,
-		)
-	}
-	if err := rows.Close(); err != nil {
-		return inconsistent(
-			"close global identity presence submission identifiers",
 			err,
 		)
 	}
@@ -169,7 +162,7 @@ func (sqliteStore *Store) globalIdentityPresenceSubmissionAudit(
 			err,
 		)
 	}
-	deploymentKey, err := globalIdentityDeploymentKey(deploymentDER)
+	deploymentKey, err := protocol.ParsePublicKeyDER(deploymentDER)
 	if err != nil {
 		return globalIdentityPresenceSubmissionAudit{}, inconsistent(
 			"parse global identity presence deployment key",
@@ -205,7 +198,7 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceSubmission(
 		submission.totalCommitmentCount >
 			submission.chunkCount*4096 ||
 		submission.chunkCount >
-			maxPresenceAuditInt64(1, submission.totalCommitmentCount) ||
+			max(1, submission.totalCommitmentCount) ||
 		!protocol.IsDigest(submission.commitmentSetHash) ||
 		!validPersistedTimestamp(submission.createdAt) {
 		return inconsistentMessage(
@@ -251,8 +244,7 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceSubmission(
 	if err != nil {
 		return err
 	}
-	if len(chunks) < 1 ||
-		int64(len(chunks)) > submission.chunkCount {
+	if len(chunks) == 0 {
 		return inconsistentMessage(
 			"global identity presence submission %s has an invalid chunk count",
 			submission.submissionID,
@@ -262,13 +254,10 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceSubmission(
 	var previousAcceptedAt string
 	for index := range chunks {
 		chunk := &chunks[index]
-		if chunk.chunkIndex != int64(index) ||
-			chunk.acceptanceIndex != int64(index)+1 ||
-			chunk.receivedChunkCount != chunk.acceptanceIndex ||
-			(chunk.itemCount == 0 &&
-				submission.totalCommitmentCount != 0) ||
-			chunk.itemCount != int64(len(chunk.commitments)) ||
+		if (chunk.itemCount == 0 &&
+			submission.totalCommitmentCount != 0) ||
 			chunk.itemCount > 4096 ||
+			chunk.itemCount != int64(len(chunk.commitments)) ||
 			!validPersistedTimestamp(chunk.requestTimestamp) ||
 			!validPersistedTimestamp(chunk.acceptedAt) ||
 			(previousAcceptedAt != "" &&
@@ -343,6 +332,10 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceSubmission(
 					chunk.chunkIndex,
 				)
 			}
+			// Duplicate commitments in this sorted chunk share the same historical boundary.
+			if commitmentIndex > 0 && chunk.commitments[commitmentIndex-1] == commitment {
+				continue
+			}
 			active, err := globalIdentityCommitmentActiveForPeriod(
 				ctx,
 				sqliteStore.db,
@@ -350,7 +343,7 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceSubmission(
 				submission.keyVersion,
 				commitment,
 				submission.period,
-				0,
+				presenceLinkBoundary{eventIndex: completion.eventIndex, acceptedAt: chunk.acceptedAt},
 			)
 			if err != nil {
 				return inconsistent(
@@ -388,13 +381,8 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceSubmission(
 			submission.submissionID,
 		)
 	}
+	// Every receipt was already checked against completion.exists and its index.
 	if !complete {
-		if chunks[len(chunks)-1].complete {
-			return inconsistentMessage(
-				"partial global identity presence submission %s is marked complete",
-				submission.submissionID,
-			)
-		}
 		return nil
 	}
 	for index, commitment := range aggregateCommitments {
@@ -413,8 +401,6 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceSubmission(
 			),
 		) != submission.commitmentSetHash ||
 		!chunks[len(chunks)-1].complete ||
-		completion.completingChunkIndex !=
-			chunks[len(chunks)-1].chunkIndex ||
 		completion.completedAt != chunks[len(chunks)-1].acceptedAt {
 		return inconsistentMessage(
 			"global identity presence submission %s has an invalid completed set",
@@ -485,8 +471,9 @@ func (sqliteStore *Store) verifyGlobalIdentityPresenceSubmissionSource(
 	).Scan(&priorBatchID, &priorRevision)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		if submission.revision != 1 ||
-			submission.supersedesBatchID != "" {
+		// Revision follows the QMAU source. A newer source can replace a
+		// report before this deployment sends its first presence batch.
+		if submission.supersedesBatchID != "" {
 			return inconsistentMessage(
 				"global identity presence submission %s has an invalid first revision",
 				submission.submissionID,
@@ -546,72 +533,39 @@ func (sqliteStore *Store) globalIdentityPresenceChunkAudits(
 	ctx context.Context,
 	submission globalIdentityPresenceSubmissionAudit,
 ) ([]globalIdentityPresenceChunkAudit, error) {
+	// Keep both result sets ordered. The item primary key begins with
+	// (submission_id, chunk_index, item_index), so one scan serves every chunk.
 	rows, err := sqliteStore.db.QueryContext(ctx, `
-		SELECT chunk_index
+		SELECT
+			chunk_index,
+			idempotency_key,
+			request_nonce,
+			request_timestamp,
+			request_hash,
+			payload_hash,
+			request_signature,
+			item_count,
+			acceptance_index,
+			received_chunk_count,
+			complete,
+			completed_batch_id,
+			completed_event_hash,
+			accepted_at,
+			registry_key_id,
+			receipt_hash,
+			receipt_signature
 		FROM global_identity_presence_chunks
 		WHERE submission_id = ?
-		ORDER BY acceptance_index`,
-		submission.submissionID,
-	)
+		ORDER BY acceptance_index`, submission.submissionID)
 	if err != nil {
-		return nil, inconsistent(
-			"read global identity presence chunk identifiers",
-			err,
-		)
+		return nil, inconsistent("read global identity presence chunks", err)
 	}
-	indexes := make([]int64, 0)
+	defer rows.Close()
+	var chunks []globalIdentityPresenceChunkAudit
 	for rows.Next() {
-		var chunkIndex int64
-		if err := rows.Scan(&chunkIndex); err != nil {
-			rows.Close()
-			return nil, inconsistent(
-				"scan global identity presence chunk identifier",
-				err,
-			)
-		}
-		indexes = append(indexes, chunkIndex)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, inconsistent(
-			"iterate global identity presence chunk identifiers",
-			err,
-		)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent(
-			"close global identity presence chunk identifiers",
-			err,
-		)
-	}
-	chunks := make([]globalIdentityPresenceChunkAudit, 0, len(indexes))
-	for _, chunkIndex := range indexes {
 		var chunk globalIdentityPresenceChunkAudit
 		var complete int
-		if err := sqliteStore.db.QueryRowContext(ctx, `
-			SELECT
-				chunk_index,
-				idempotency_key,
-				request_nonce,
-				request_timestamp,
-				request_hash,
-				payload_hash,
-				request_signature,
-				item_count,
-				acceptance_index,
-				received_chunk_count,
-				complete,
-				completed_batch_id,
-				completed_event_hash,
-				accepted_at,
-				registry_key_id,
-				receipt_hash,
-				receipt_signature
-			FROM global_identity_presence_chunks
-			WHERE submission_id = ? AND chunk_index = ?`,
-			submission.submissionID,
-			chunkIndex,
-		).Scan(
+		if err := rows.Scan(
 			&chunk.chunkIndex,
 			&chunk.idempotencyKey,
 			&chunk.nonce,
@@ -636,61 +590,40 @@ func (sqliteStore *Store) globalIdentityPresenceChunkAudits(
 			)
 		}
 		chunk.complete = complete == 1
-		itemRows, err := sqliteStore.db.QueryContext(ctx, `
-			SELECT item_index, key_version, network_identity_commitment
-			FROM global_identity_presence_chunk_items
-			WHERE submission_id = ? AND chunk_index = ?
-			ORDER BY item_index`,
-			submission.submissionID,
-			chunkIndex,
-		)
-		if err != nil {
-			return nil, inconsistent(
-				"read global identity presence chunk items",
-				err,
-			)
-		}
-		for itemRows.Next() {
-			var itemIndex, keyVersion int64
-			var commitment string
-			if err := itemRows.Scan(
-				&itemIndex,
-				&keyVersion,
-				&commitment,
-			); err != nil {
-				itemRows.Close()
-				return nil, inconsistent(
-					"scan global identity presence chunk item",
-					err,
-				)
-			}
-			if itemIndex != int64(len(chunk.commitments)) ||
-				keyVersion != submission.keyVersion {
-				itemRows.Close()
-				return nil, inconsistentMessage(
-					"global identity presence submission %s has invalid chunk item indexes",
-					submission.submissionID,
-				)
-			}
-			chunk.commitments = append(
-				chunk.commitments,
-				commitment,
-			)
-		}
-		if err := itemRows.Err(); err != nil {
-			itemRows.Close()
-			return nil, inconsistent(
-				"iterate global identity presence chunk items",
-				err,
-			)
-		}
-		if err := itemRows.Close(); err != nil {
-			return nil, inconsistent(
-				"close global identity presence chunk items",
-				err,
-			)
+
+		if chunk.chunkIndex != int64(len(chunks)) || chunk.chunkIndex >= submission.chunkCount ||
+			chunk.acceptanceIndex != chunk.chunkIndex+1 || chunk.receivedChunkCount != chunk.acceptanceIndex {
+			return nil, inconsistentMessage("global identity presence submission %s has invalid chunk sequencing", submission.submissionID)
 		}
 		chunks = append(chunks, chunk)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, inconsistent("iterate global identity presence chunks", err)
+	}
+	items, err := sqliteStore.db.QueryContext(ctx, `
+		SELECT chunk_index, item_index, key_version, network_identity_commitment
+		FROM global_identity_presence_chunk_items
+		WHERE submission_id = ?
+		ORDER BY chunk_index, item_index`, submission.submissionID)
+	if err != nil {
+		return nil, inconsistent("read global identity presence chunk items", err)
+	}
+	defer items.Close()
+	for items.Next() {
+		var chunkIndex, itemIndex, keyVersion int64
+		var commitment string
+		if err := items.Scan(&chunkIndex, &itemIndex, &keyVersion, &commitment); err != nil {
+			return nil, inconsistent("scan global identity presence chunk item", err)
+		}
+		if chunkIndex < 0 || chunkIndex >= int64(len(chunks)) ||
+			itemIndex != int64(len(chunks[chunkIndex].commitments)) || keyVersion != submission.keyVersion {
+			return nil, inconsistentMessage("global identity presence submission %s has invalid chunk item indexes", submission.submissionID)
+		}
+		chunk := &chunks[chunkIndex]
+		chunk.commitments = append(chunk.commitments, commitment)
+	}
+	if err := items.Err(); err != nil {
+		return nil, inconsistent("iterate global identity presence chunk items", err)
 	}
 	return chunks, nil
 }
@@ -778,11 +711,4 @@ func validGlobalIdentityPresencePeriod(value string) bool {
 	}
 	parsed, err := time.Parse("2006-01", value)
 	return err == nil && parsed.Format("2006-01") == value
-}
-
-func maxPresenceAuditInt64(left, right int64) int64 {
-	if left > right {
-		return left
-	}
-	return right
 }

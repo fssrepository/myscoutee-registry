@@ -43,21 +43,8 @@ func (sqliteStore *Store) AcceptGlobalIdentityPresenceBatch(
 	if !errors.Is(err, store.ErrNotFound) {
 		return store.GlobalIdentityPresenceRecord{}, false, err
 	}
-	if _, eventErr := globalIdentityEventByIdempotency(
-		ctx,
-		tx,
-		input.DeploymentID,
-		input.IdempotencyKey,
-	); eventErr == nil {
-		return store.GlobalIdentityPresenceRecord{}, false,
-			store.ErrIdempotencyConflict
-	} else if !errors.Is(eventErr, store.ErrNotFound) {
-		return store.GlobalIdentityPresenceRecord{}, false, eventErr
-	}
-	if err := ensureGlobalIdentityPresenceNonceAvailable(
-		ctx,
-		tx,
-		input.DeploymentID,
+	if err := ensureGlobalIdentityRequestAvailable(
+		ctx, tx, input.DeploymentID, input.IdempotencyKey,
 		input.Nonce,
 		input.RequestHash,
 	); err != nil {
@@ -123,7 +110,7 @@ func (sqliteStore *Store) AcceptGlobalIdentityPresenceBatch(
 			input.KeyVersion,
 			commitment,
 			input.Period,
-			0,
+			presenceLinkBoundary{},
 		)
 		if err != nil {
 			return store.GlobalIdentityPresenceRecord{}, false, err
@@ -222,7 +209,7 @@ func (sqliteStore *Store) AcceptGlobalIdentityPresenceBatch(
 				input.KeyVersion,
 				commitment,
 				input.Period,
-				0,
+				presenceLinkBoundary{},
 			)
 			if linkErr != nil {
 				return store.GlobalIdentityPresenceRecord{}, false, linkErr
@@ -536,14 +523,9 @@ func globalIdentityCompletedCommitments(
 		}
 		seen[chunkIndex] = true
 		expectedItemCounts[chunkIndex] = itemCount
-		if !itemIndex.Valid {
-			if itemCount != 0 {
-				rows.Close()
-				return nil, store.ErrInconsistentState
-			}
-			continue
-		}
-		if !keyVersion.Valid ||
+		// An empty set occupies a single in-flight chunk. Every chunk
+		// previously staged for a multi-part submission must contain items.
+		if !itemIndex.Valid || !keyVersion.Valid ||
 			!commitment.Valid ||
 			keyVersion.Int64 != input.KeyVersion ||
 			itemIndex.Int64 != int64(len(chunks[chunkIndex])) ||
@@ -557,15 +539,8 @@ func globalIdentityCompletedCommitments(
 		)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, fmt.Errorf(
 			"iterate staged global identity presence items: %w",
-			err,
-		)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf(
-			"close staged global identity presence items: %w",
 			err,
 		)
 	}
@@ -795,42 +770,6 @@ func insertCompletedGlobalIdentityPresence(
 	return nil
 }
 
-func ensureGlobalIdentityPresenceNonceAvailable(
-	ctx context.Context,
-	tx *sql.Tx,
-	deploymentID string,
-	nonce string,
-	requestHash string,
-) error {
-	var persisted string
-	err := tx.QueryRowContext(ctx, `
-		SELECT request_hash
-		FROM global_identity_presence_chunks
-		WHERE deployment_id = ? AND request_nonce = ?`,
-		deploymentID,
-		nonce,
-	).Scan(&persisted)
-	if err == nil {
-		if persisted != requestHash {
-			return store.ErrReplayConflict
-		}
-		return store.ErrInconsistentState
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf(
-			"read global identity presence chunk nonce: %w",
-			err,
-		)
-	}
-	return ensureGlobalIdentityNonceAvailable(
-		ctx,
-		tx,
-		deploymentID,
-		nonce,
-		requestHash,
-	)
-}
-
 func verifyPresenceQMAUSource(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -860,6 +799,15 @@ func verifyPresenceQMAUSource(
 	return nil
 }
 
+// Completed events have a total order. A staged chunk has only its signed
+// acceptance time, with second precision. A link established in that second
+// can be used, and a removal in the same second may follow the receipt.
+// New writes and completion always check the current link without a cutoff.
+type presenceLinkBoundary struct {
+	eventIndex int64
+	acceptedAt string
+}
+
 func globalIdentityCommitmentActiveForPeriod(
 	ctx context.Context,
 	queryer queryRower,
@@ -867,7 +815,7 @@ func globalIdentityCommitmentActiveForPeriod(
 	keyVersion int64,
 	commitment string,
 	period string,
-	throughEventIndex int64,
+	boundary presenceLinkBoundary,
 ) (bool, error) {
 	var active int
 	if err := queryer.QueryRowContext(ctx, `
@@ -887,6 +835,7 @@ func globalIdentityCommitmentActiveForPeriod(
 			  )
 			  AND e.period <= ?
 			  AND (? = 0 OR h.event_index <= ?)
+			  AND (? = '' OR e.accepted_at <= ?)
 			  AND NOT EXISTS (
 			      SELECT 1
 			      FROM global_identity_link_history h2
@@ -895,6 +844,7 @@ func globalIdentityCommitmentActiveForPeriod(
 			      WHERE h2.link_id = h.link_id
 			        AND h2.event_index > h.event_index
 			        AND (? = 0 OR h2.event_index <= ?)
+			        AND (? = '' OR e2.accepted_at < ?)
 			        AND e2.action IN (?, ?)
 			        AND e2.period <= ?
 			  )
@@ -905,10 +855,10 @@ func globalIdentityCommitmentActiveForPeriod(
 		period,
 		period,
 		period,
-		throughEventIndex,
-		throughEventIndex,
-		throughEventIndex,
-		throughEventIndex,
+		boundary.eventIndex, boundary.eventIndex,
+		boundary.acceptedAt, boundary.acceptedAt,
+		boundary.eventIndex, boundary.eventIndex,
+		boundary.acceptedAt, boundary.acceptedAt,
 		protocol.GlobalIdentityActionCorrect,
 		protocol.GlobalIdentityActionUnlink,
 		period,
@@ -1012,13 +962,8 @@ func calculateGlobalIdentitySnapshot(
 		covered++
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return protocol.GlobalIdentityDedupSnapshot{},
 			fmt.Errorf("iterate global identity presence totals: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return protocol.GlobalIdentityDedupSnapshot{},
-			fmt.Errorf("close global identity presence totals: %w", err)
 	}
 
 	globalIDs := make(map[string]struct{})
@@ -1061,13 +1006,8 @@ func calculateGlobalIdentitySnapshot(
 		globalIDs[globalID] = struct{}{}
 	}
 	if err := identityRows.Err(); err != nil {
-		identityRows.Close()
 		return protocol.GlobalIdentityDedupSnapshot{},
 			fmt.Errorf("iterate unique global identities: %w", err)
-	}
-	if err := identityRows.Close(); err != nil {
-		return protocol.GlobalIdentityDedupSnapshot{},
-			fmt.Errorf("close unique global identities: %w", err)
 	}
 
 	if candidate != nil {
@@ -1133,33 +1073,6 @@ func calculateGlobalIdentitySnapshot(
 			privateEventHash,
 		),
 	)
-	return snapshot, nil
-}
-
-func writeGlobalIdentitySnapshot(
-	ctx context.Context,
-	tx *sql.Tx,
-	period string,
-	event store.GlobalIdentityEvent,
-	privateEventHash string,
-) (protocol.GlobalIdentityDedupSnapshot, error) {
-	snapshot, err := calculateGlobalIdentitySnapshot(
-		ctx,
-		tx,
-		period,
-		event.EventIndex,
-		privateEventHash,
-		nil,
-	)
-	if err != nil {
-		return protocol.GlobalIdentityDedupSnapshot{}, err
-	}
-	snapshot.RegistryScope = event.RegistryScope
-	snapshot.ThroughEventHash = event.EventHash
-	snapshot.GeneratedAt = event.AcceptedAt
-	if err := insertGlobalIdentitySnapshot(ctx, tx, snapshot); err != nil {
-		return protocol.GlobalIdentityDedupSnapshot{}, err
-	}
 	return snapshot, nil
 }
 
@@ -1391,6 +1304,11 @@ func globalIdentityPresenceByIdempotency(
 		queryer,
 		eventIndex.Int64,
 	)
+	// A completed chunk already reserved this request. A missing batch,
+	// event or snapshot cannot be treated as an unused idempotency key.
+	if errors.Is(err, store.ErrNotFound) {
+		return store.GlobalIdentityPresenceRecord{}, inconsistent("missing completed global identity presence data", err)
+	}
 	if err != nil {
 		return store.GlobalIdentityPresenceRecord{}, err
 	}

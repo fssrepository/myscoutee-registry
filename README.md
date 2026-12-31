@@ -100,5 +100,5 @@ npm --prefix config/packaging test -- --list
 ```
 
 Public configuration and Docker build contexts stay in `config/packaging`;
-release artifacts use `build/build/packaging/dist`. The process E2E suite is under
-[`tests/e2e`](tests/e2e/README.md).
+release artifacts use `build/build/packaging/dist`. The application repository owns the
+[Registry process and operator flows](../myscoutee/tests/e2e/README.md#local-service-restarts).

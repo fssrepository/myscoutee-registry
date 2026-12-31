@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -268,21 +269,16 @@ func (sqliteStore *Store) CreateExitAllocation(
 		ctx,
 		tx,
 		review,
+		input.AcceptedAt,
 		beneficiaryType,
 		beneficiaryID,
 	)
 	if err != nil {
 		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, err
 	}
-	if err := ensureExitAllocationSourceClockTx(
-		ctx,
-		tx,
-		input.AcceptedAt,
-		exitEvent.AcceptedAt,
-		transferHead.AcceptedAt,
-		sources,
-	); err != nil {
-		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, err
+	if input.AcceptedAt < exitEvent.AcceptedAt ||
+		(transferHead.AcceptedAt != "" && input.AcceptedAt < transferHead.AcceptedAt) {
+		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, store.ErrExitAllocationClockBeforeHead
 	}
 
 	record := store.ExitAllocationRecord{
@@ -385,21 +381,19 @@ func (sqliteStore *Store) CreateExitAllocation(
 	if err := insertExitAllocationEventTx(ctx, tx, event); err != nil {
 		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, err
 	}
-	if err := insertExitAllocationStateTx(
-		ctx,
-		tx,
-		exitAllocationStateFromEvent(record, event),
-	); err != nil {
+	state := exitAllocationStateFromEvent(record, event)
+	if err := insertExitAllocationStateTx(ctx, tx, state); err != nil {
 		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false,
 			fmt.Errorf("commit final exit allocation create: %w", err)
 	}
-	allocation, err := sqliteStore.ExitAllocation(ctx, record.AllocationID)
-	if err != nil {
-		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, err
-	}
+	// Return the state committed by this transaction. A later read could
+	// observe a concurrent transition or fail after a successful commit.
+	allocation := exitAllocationFromState(record, state)
+	allocation.Events = []store.ExitAllocationEvent{event}
+	event.Signature = slices.Clone(event.Signature)
 	return event, allocation, false, nil
 }
 
@@ -490,7 +484,7 @@ func (sqliteStore *Store) VerifyExitAllocation(
 		protocol.ExitAllocationDecisionCompletedTransfer {
 		requestedBeneficiaryID = ""
 	}
-	beneficiaryType, beneficiaryID, transferIndex, transferHash, err :=
+	beneficiaryType, beneficiaryID, transferIndex, _, err :=
 		resolveExitAllocationDecisionTx(
 			ctx,
 			tx,
@@ -506,9 +500,7 @@ func (sqliteStore *Store) VerifyExitAllocation(
 	if beneficiaryType != current.Record.BeneficiaryType ||
 		beneficiaryID != current.Record.BeneficiaryID ||
 		transferIndex !=
-			current.Record.OwnershipTransferCompletionEventIndex ||
-		transferHash !=
-			current.Record.OwnershipTransferCompletionEventHash {
+			current.Record.OwnershipTransferCompletionEventIndex {
 		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false,
 			store.ErrExitAllocationTransferBoundary
 	}
@@ -516,6 +508,7 @@ func (sqliteStore *Store) VerifyExitAllocation(
 		ctx,
 		tx,
 		review,
+		current.Record.CreatedAt,
 		beneficiaryType,
 		beneficiaryID,
 	)
@@ -551,6 +544,9 @@ func (sqliteStore *Store) VerifyExitAllocation(
 		RegistryScope:               input.RegistryScope,
 		RegistryKeyID:               input.RegistryKeyID,
 	}
+	if event.PayloadHash != protocol.Digest(protocol.ExitAllocationEventPayloadMessage(exitAllocationProtocolEvent(event))) {
+		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, store.ErrInconsistentState
+	}
 	event.EventHash = protocol.Digest(
 		protocol.ExitAllocationEventHashMessage(
 			exitAllocationProtocolEvent(event),
@@ -564,21 +560,19 @@ func (sqliteStore *Store) VerifyExitAllocation(
 	if err := insertExitAllocationEventTx(ctx, tx, event); err != nil {
 		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, err
 	}
-	if err := insertExitAllocationStateTx(
-		ctx,
-		tx,
-		exitAllocationStateFromEvent(current.Record, event),
-	); err != nil {
+	state := exitAllocationStateFromEvent(current.Record, event)
+	if err := insertExitAllocationStateTx(ctx, tx, state); err != nil {
 		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false,
 			fmt.Errorf("commit final exit allocation verify: %w", err)
 	}
-	allocation, err := sqliteStore.ExitAllocation(ctx, input.AllocationID)
-	if err != nil {
-		return store.ExitAllocationEvent{}, store.ExitAllocation{}, false, err
-	}
+	// Return the state committed by this transaction. A later read could
+	// observe a concurrent transition or fail after a successful commit.
+	allocation := exitAllocationFromState(current.Record, state)
+	allocation.Events = append(current.Events, event)
+	event.Signature = slices.Clone(event.Signature)
 	return event, allocation, false, nil
 }
 
@@ -593,6 +587,10 @@ func (sqliteStore *Store) ExitAllocations(
 	ctx context.Context,
 	query store.ExitAllocationQuery,
 ) (store.ExitAllocationPage, error) {
+	capacity, err := pageCapacity(query.Limit)
+	if err != nil {
+		return store.ExitAllocationPage{}, err
+	}
 	rows, err := sqliteStore.db.QueryContext(
 		ctx,
 		exitAllocationStateSelect+`
@@ -620,7 +618,7 @@ func (sqliteStore *Store) ExitAllocations(
 			fmt.Errorf("list final exit allocation state rows: %w", err)
 	}
 	defer rows.Close()
-	states := make([]exitAllocationState, 0, query.Limit+1)
+	states := make([]exitAllocationState, 0, capacity+1)
 	for rows.Next() {
 		state, scanErr := scanExitAllocationState(rows)
 		if scanErr != nil {
@@ -656,7 +654,7 @@ func (sqliteStore *Store) ExitAllocations(
 
 func exitAllocationByIDQuery(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	allocationID string,
 ) (store.ExitAllocation, error) {
 	record, err := exitAllocationRecordByID(ctx, queryer, allocationID)
@@ -688,7 +686,7 @@ func exitAllocationByIDQuery(
 
 func exitAllocationRecordByID(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	allocationID string,
 ) (store.ExitAllocationRecord, error) {
 	record, err := scanExitAllocationRecord(queryer.QueryRowContext(
@@ -720,7 +718,7 @@ func exitAllocationRecordByID(
 
 func exitAllocationSourcesByAllocation(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	allocationID string,
 ) ([]store.ExitAllocationSettlementSource, error) {
 	rows, err := queryer.QueryContext(
@@ -750,7 +748,7 @@ func exitAllocationSourcesByAllocation(
 
 func exitAllocationCurrenciesByAllocation(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	allocationID string,
 ) ([]store.ExitAllocationCurrency, error) {
 	rows, err := queryer.QueryContext(
@@ -780,7 +778,7 @@ func exitAllocationCurrenciesByAllocation(
 
 func exitAllocationEventsByAllocation(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	allocationID string,
 ) ([]store.ExitAllocationEvent, error) {
 	rows, err := queryer.QueryContext(
@@ -810,7 +808,7 @@ func exitAllocationEventsByAllocation(
 
 func exitAllocationEventHeadQuery(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 ) (store.ExitAllocationEvent, error) {
 	event, err := scanExitAllocationEvent(queryer.QueryRowContext(
 		ctx,
@@ -828,7 +826,7 @@ func exitAllocationEventHeadQuery(
 
 func exitAllocationEventByIdempotency(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	idempotencyKey string,
 ) (store.ExitAllocationEvent, error) {
 	return scanExitAllocationEvent(queryer.QueryRowContext(
@@ -844,38 +842,7 @@ func exactExitAllocationReviewTx(
 	reviewID string,
 	verificationEventHash string,
 ) (store.ExitReview, store.ExitReviewEvent, error) {
-	review, err := exitReviewByIDQuery(ctx, tx, reviewID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return store.ExitReview{}, store.ExitReviewEvent{},
-				store.ErrExitAllocationExitBoundary
-		}
-		return store.ExitReview{}, store.ExitReviewEvent{}, err
-	}
-	if review.Status != protocol.ExitReviewStatusEligible ||
-		review.LatestAction != protocol.ExitReviewActionVerify ||
-		review.LatestEventHash != verificationEventHash {
-		return store.ExitReview{}, store.ExitReviewEvent{},
-			store.ErrExitAllocationExitBoundary
-	}
-	event, err := scanExitReviewEvent(tx.QueryRowContext(
-		ctx,
-		exitReviewEventSelect+`
-		WHERE review_id = ?
-		  AND event_index = ?
-		  AND event_hash = ?
-		  AND action = 'verify'
-		  AND resulting_status = 'verified-eligible'`,
-		reviewID,
-		review.LatestEventIndex,
-		verificationEventHash,
-	))
-	if err != nil ||
-		event.RecordHash != review.Record.RecordHash {
-		return store.ExitReview{}, store.ExitReviewEvent{},
-			store.ErrExitAllocationExitBoundary
-	}
-	return review, event, nil
+	return verifiedExitReviewTx(ctx, tx, reviewID, verificationEventHash, store.ErrExitAllocationExitBoundary)
 }
 
 func resolveExitAllocationDecisionTx(
@@ -905,6 +872,7 @@ func resolveExitAllocationDecisionTx(
 				review.Record.TargetDeploymentID ||
 			transfer.Record.ClaimActionID != review.Record.ClaimActionID ||
 			transfer.Record.SourceGroupID != review.Record.GroupID ||
+			transfer.Membership.CompletionEventIndex != transfer.LatestEventIndex ||
 			transfer.Membership.CompletionEventHash != completionEventHash ||
 			transfer.LatestEventHash != completionEventHash {
 			return "", "", 0, "", store.ErrExitAllocationTransferBoundary
@@ -995,6 +963,7 @@ func deriveExitAllocationRowsTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	review store.ExitReview,
+	createdAt string,
 	beneficiaryType string,
 	beneficiaryID string,
 ) (
@@ -1005,79 +974,98 @@ func deriveExitAllocationRowsTx(
 	sources := make([]store.ExitAllocationSettlementSource, 0, len(
 		review.Record.Settlements,
 	))
-	type total struct {
-		fractionDigits int64
-		minor          int64
+	// One ordered read pins both the settlement values and their clocks to
+	// the review. Compare each row to the frozen boundary before summing.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT b.boundary_order, s.settlement_id, s.currency_code, s.fraction_digits,
+			s.period, s.revision, s.ledger_index, s.settlement_hash, s.source_fingerprint,
+			s.allocation_hash, s.accepted_at, COALESCE(a.network_pool_allocation_minor, 0)
+		FROM exit_review_settlement_boundaries b
+		JOIN settlements s ON s.settlement_id = b.settlement_id
+		LEFT JOIN settlement_allocations a
+		  ON a.settlement_id = s.settlement_id AND a.beneficiary_type = 'OPERATOR_GROUP'
+		 AND a.beneficiary_id = ?
+		WHERE b.review_id = ? ORDER BY b.boundary_order`, review.Record.GroupID, review.Record.ReviewID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read frozen settlement allocation sources: %w", err)
 	}
-	totals := make(map[string]total)
-	for _, boundary := range review.Record.Settlements {
-		var source store.ExitAllocationSettlementSource
-		var allocationMinor int64
-		err := tx.QueryRowContext(ctx, `
-			SELECT
-				settlement.currency_code,
-				settlement.fraction_digits,
-				settlement.period,
-				settlement.revision,
-				settlement.ledger_index,
-				settlement.settlement_hash,
-				settlement.source_fingerprint,
-				settlement.allocation_hash,
-				COALESCE((
-					SELECT allocation.network_pool_allocation_minor
-					FROM settlement_allocations allocation
-					WHERE allocation.settlement_id =
-						settlement.settlement_id
-					  AND allocation.beneficiary_type = 'OPERATOR_GROUP'
-					  AND allocation.beneficiary_id = ?
-				), 0)
-			FROM settlements settlement
-			WHERE settlement.settlement_id = ?`,
-			review.Record.GroupID,
-			boundary.SettlementID,
-		).Scan(
-			&source.CurrencyCode,
-			&source.FractionDigits,
-			&source.Period,
-			&source.Revision,
-			&source.LedgerIndex,
-			&source.SettlementHash,
-			&source.SourceFingerprint,
-			&source.SettlementAllocationHash,
-			&allocationMinor,
-		)
-		if err != nil {
-			return nil, nil, fmt.Errorf(
-				"read frozen settlement allocation source: %w",
-				err,
-			)
+	defer rows.Close()
+	for rows.Next() {
+		if len(sources) >= len(review.Record.Settlements) {
+			return nil, nil, store.ErrExitAllocationConservation
 		}
-		source.BoundaryOrder = boundary.BoundaryOrder
-		source.SettlementID = boundary.SettlementID
-		source.DistributableMinor = allocationMinor
-		if source.Period != boundary.Period ||
+		boundary := review.Record.Settlements[len(sources)]
+		var source store.ExitAllocationSettlementSource
+		var settlementAcceptedAt string
+		if err := rows.Scan(&source.BoundaryOrder, &source.SettlementID, &source.CurrencyCode, &source.FractionDigits,
+			&source.Period, &source.Revision, &source.LedgerIndex, &source.SettlementHash, &source.SourceFingerprint,
+			&source.SettlementAllocationHash, &settlementAcceptedAt, &source.DistributableMinor); err != nil {
+			return nil, nil, fmt.Errorf("scan frozen settlement allocation source: %w", err)
+		}
+		if createdAt < settlementAcceptedAt {
+			return nil, nil, store.ErrExitAllocationClockBeforeHead
+		}
+		if source.BoundaryOrder != boundary.BoundaryOrder || source.SettlementID != boundary.SettlementID ||
+			source.Period != boundary.Period ||
 			source.CurrencyCode != boundary.CurrencyCode ||
 			source.Revision != boundary.Revision ||
 			source.LedgerIndex != boundary.LedgerIndex ||
 			source.SettlementHash != boundary.SettlementHash ||
 			source.SourceFingerprint != boundary.SourceFingerprint ||
-			source.SettlementAllocationHash != boundary.AllocationHash ||
-			!protocol.SettlementMinorAmountIsSafe(allocationMinor) {
+			source.SettlementAllocationHash != boundary.AllocationHash {
 			return nil, nil, store.ErrExitAllocationConservation
 		}
+		sources = append(sources, source)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate frozen settlement allocation sources: %w", err)
+	}
+	if len(sources) != len(review.Record.Settlements) {
+		return nil, nil, store.ErrExitAllocationConservation
+	}
+	currencies, err := deriveExitAllocationCurrencies(sources, beneficiaryType, beneficiaryID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sources, currencies, nil
+}
+
+// Rebuild the entire distribution from the frozen sources on both creation and replay.
+func deriveExitAllocationCurrencies(sources []store.ExitAllocationSettlementSource, beneficiaryType, beneficiaryID string) ([]store.ExitAllocationCurrency, error) {
+	type total struct {
+		fractionDigits int64
+		minor          int64
+	}
+	totals := make(map[string]total)
+	for index, source := range sources {
+		if source.BoundaryOrder != int64(index) ||
+			!validHexID(source.SettlementID, "stl_", 32) ||
+			!validExitAllocationCurrencyCode(source.CurrencyCode) ||
+			source.FractionDigits < 0 ||
+			source.FractionDigits > 9 ||
+			source.Revision < 1 ||
+			source.LedgerIndex < 1 ||
+			!protocol.IsDigest(source.SettlementHash) ||
+			!protocol.IsDigest(source.SourceFingerprint) ||
+			!protocol.IsDigest(source.SettlementAllocationHash) ||
+			!protocol.SettlementMinorAmountIsSafe(
+				source.DistributableMinor,
+			) {
+			return nil, store.ErrExitAllocationConservation
+		}
+		allocationMinor := source.DistributableMinor
 		current, currencyExists := totals[source.CurrencyCode]
 		if currencyExists &&
 			current.fractionDigits != source.FractionDigits {
-			return nil, nil, store.ErrExitAllocationConservation
+			return nil, store.ErrExitAllocationConservation
 		}
 		if current.minor >
 			protocol.SettlementMaximumSafeMinor-allocationMinor {
-			return nil, nil, store.ErrExitAllocationConservation
+			return nil, store.ErrExitAllocationConservation
 		}
 		current.fractionDigits = source.FractionDigits
 		current.minor += allocationMinor
 		totals[source.CurrencyCode] = current
-		sources = append(sources, source)
 	}
 	codes := make([]string, 0, len(totals))
 	for code := range totals {
@@ -1097,36 +1085,7 @@ func deriveExitAllocationRowsTx(
 			BeneficiaryID:      beneficiaryID,
 		})
 	}
-	return sources, currencies, nil
-}
-
-func ensureExitAllocationSourceClockTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	acceptedAt string,
-	exitAcceptedAt string,
-	transferAcceptedAt string,
-	sources []store.ExitAllocationSettlementSource,
-) error {
-	if acceptedAt < exitAcceptedAt ||
-		(transferAcceptedAt != "" && acceptedAt < transferAcceptedAt) {
-		return store.ErrExitAllocationClockBeforeHead
-	}
-	for _, source := range sources {
-		var settlementAcceptedAt string
-		if err := tx.QueryRowContext(ctx, `
-			SELECT accepted_at
-			FROM settlements
-			WHERE settlement_id = ?`,
-			source.SettlementID,
-		).Scan(&settlementAcceptedAt); err != nil {
-			return fmt.Errorf("read final allocation settlement clock: %w", err)
-		}
-		if acceptedAt < settlementAcceptedAt {
-			return store.ErrExitAllocationClockBeforeHead
-		}
-	}
-	return nil
+	return currencies, nil
 }
 
 func insertExitAllocationRecordTx(

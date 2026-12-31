@@ -125,6 +125,10 @@ func TestExitReviewReplayReturnsOriginalReceiptAndCurrentState(t *testing.T) {
 	if _, err := s.ExitReview(ctx, freeze.CandidateReviewID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("failed freeze left a record: %v", err)
 	}
+	checkInsertRollback(t, s, func() (bool, error) {
+		_, _, dup, err := s.FreezeExitReview(ctx, freeze, f.signReview)
+		return dup, err
+	}, "exit_reviews", "exit_review_deployments", "exit_review_settlement_boundaries", "exit_review_events", "exit_review_state_rows")
 	first, pending, duplicate, err := s.FreezeExitReview(ctx, freeze, f.signReview)
 	if err != nil || duplicate || pending.Status != protocol.ExitReviewStatusPending || first.EventIndex != 1 || pending.Record.DeploymentCount != 1 {
 		t.Fatalf("freeze: %q, %d members, event %d, duplicate %v, %v", pending.Status, pending.Record.DeploymentCount, first.EventIndex, duplicate, err)
@@ -137,6 +141,10 @@ func TestExitReviewReplayReturnsOriginalReceiptAndCurrentState(t *testing.T) {
 	if got, err := s.ExitReview(ctx, verify.ReviewID); err != nil || !reflect.DeepEqual(got, pending) {
 		t.Fatalf("failed verification changed state: %v", err)
 	}
+	checkInsertRollback(t, s, func() (bool, error) {
+		_, _, dup, err := s.AppendExitReviewEvent(ctx, verify, f.signReview)
+		return dup, err
+	}, "exit_review_events", "exit_review_state_rows")
 	second, eligible, duplicate, err := s.AppendExitReviewEvent(ctx, verify, f.signReview)
 	if err != nil || duplicate || eligible.Status != protocol.ExitReviewStatusEligible || second.EventIndex != 2 || second.PreviousReviewEventHash != first.EventHash {
 		t.Fatalf("verify: %q, event %d, duplicate %v, %v", eligible.Status, second.EventIndex, duplicate, err)
@@ -306,6 +314,10 @@ func TestExitAllocationLifecycle(t *testing.T) {
 	if _, err := s.ExitAllocation(ctx, create.CandidateAllocationID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("failed create left a record: %v", err)
 	}
+	checkInsertRollback(t, s, func() (bool, error) {
+		_, _, dup, err := s.CreateExitAllocation(ctx, create, f.signAllocation)
+		return dup, err
+	}, "exit_allocations", "exit_allocation_settlement_sources", "exit_allocation_currency_allocations", "exit_allocation_events", "exit_allocation_state_rows")
 	first, recorded, dup, err := s.CreateExitAllocation(ctx, create, f.signAllocation)
 	if err != nil || dup || first.EventIndex != 1 || recorded.Status != protocol.ExitAllocationStatusRecorded {
 		t.Fatalf("record: %q, event %d, duplicate %v, %v", recorded.Status, first.EventIndex, dup, err)
@@ -330,6 +342,10 @@ func TestExitAllocationLifecycle(t *testing.T) {
 	if got, err := s.ExitAllocation(ctx, verify.AllocationID); err != nil || !reflect.DeepEqual(got, recorded) {
 		t.Fatalf("failed verification changed state: %v", err)
 	}
+	checkInsertRollback(t, s, func() (bool, error) {
+		_, _, dup, err := s.VerifyExitAllocation(ctx, verify, f.signAllocation)
+		return dup, err
+	}, "exit_allocation_events", "exit_allocation_state_rows")
 	second, final, dup, err := s.VerifyExitAllocation(ctx, verify, f.signAllocation)
 	if err != nil || dup || second.EventIndex != 2 || second.PreviousAllocationEventHash != first.EventHash || final.Status != protocol.ExitAllocationStatusVerifiedFinal {
 		t.Fatalf("verify: %q, event %d, duplicate %v, %v", final.Status, second.EventIndex, dup, err)

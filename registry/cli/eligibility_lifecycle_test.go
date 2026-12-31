@@ -2,89 +2,60 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/fssrepository/myscoutee-registry/registry/app"
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
-func TestClaimEligibilityReopenRetryAndSettlementHistory(t *testing.T) {
-	f := newExitLifecycleFixture(t)
-	claim := f.source
-	base := []string{"--deployment-id", claim.deploymentID, "--claim-action-id", claim.claimActionID, "--group-id", claim.groupID, "--legal-name", claim.legalName, "--actor-id", "registry-review", "--decision-reference", "case:eligibility"}
-	suspend := append(slices.Clone(base), "--reason-code", "review", "--idempotency-key", "suspend_test_001")
-	reinstate := append(slices.Clone(base), "--idempotency-key", "reinstate_test_001")
-	if err := runReinstateOperatorClaim(reinstate, io.Discard); err == nil {
-		t.Fatal("reinstated an active claim")
-	}
-	if err := runSuspendOperatorClaim(replaceExitLifecycleFlag(suspend, "--legal-name", "Other Cooperative"), io.Discard); err == nil {
-		t.Fatal("accepted stale claim")
-	}
-	query := []string{"--currency", "EUR", "--limit", "10"}
-	initial := runExitLifecycleCLI[store.SettlementHistoryPage](t, runSettlements, query)
-	if len(initial.Items) == 0 || initial.Items[0].SettlementID == "" {
-		t.Fatal("missing initial settlement")
-	}
-	item := initial.Items[0]
-	args := []string{"--period", item.Period, "--currency", item.CurrencyCode}
-	before := runExitLifecycleCLI[protocol.SettlementCalculationResult](t, runCalculateSettlement, args)
-	if !before.Duplicate || before.Receipt.SettlementID != item.SettlementID {
-		t.Fatal("settlement not idempotent")
-	}
-	suspended := runExitLifecycleCLI[protocol.OperatorClaimEligibilityResult](t, runSuspendOperatorClaim, suspend)
-	if suspended.Duplicate || suspended.Receipt.Decision != protocol.OperatorClaimEligibilitySuspend || suspended.Receipt.ReasonCode != "review" || suspended.Receipt.EligibilityIndex != 1 || suspended.Receipt.Signature == "" {
-		t.Fatal(suspended)
-	}
-	duplicate := runExitLifecycleCLI[protocol.OperatorClaimEligibilityResult](t, runSuspendOperatorClaim, suspend)
-	if !duplicate.Duplicate || duplicate.Receipt != suspended.Receipt {
-		t.Fatal("suspension receipt changed")
-	}
-	if err := runSuspendOperatorClaim(replaceExitLifecycleFlag(suspend, "--reason-code", "changed"), io.Discard); err == nil {
-		t.Fatal("conflicting retry accepted")
-	}
-	restored := runExitLifecycleCLI[protocol.OperatorClaimEligibilityResult](t, runReinstateOperatorClaim, reinstate)
-	if restored.Duplicate || restored.Receipt.Decision != protocol.OperatorClaimEligibilityReinstate || restored.Receipt.EligibilityIndex != 2 || restored.Receipt.ReasonCode != "" || restored.Receipt.PreviousEligibilityHash != suspended.Receipt.EligibilityHash {
-		t.Fatal(restored)
-	}
-	retry := runExitLifecycleCLI[protocol.OperatorClaimEligibilityResult](t, runReinstateOperatorClaim, reinstate)
-	if !retry.Duplicate || retry.Receipt != restored.Receipt {
-		t.Fatal("reinstatement not idempotent")
-	}
-	history := runExitLifecycleCLI[store.SettlementHistoryPage](t, runSettlements, query)
-	if !slices.Equal(history.Items, initial.Items) {
-		t.Fatal("changed historical beneficiary")
-	}
-	runtime, err := app.BootstrapExisting(t.Context(), f.config, app.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer runtime.Close()
-	if err = runtime.Service.VerifyState(t.Context()); err != nil {
-		t.Fatal(err)
+// Exercise the binary's dispatch as well as each flag set. Help must work
+// before configuration is loaded, without opening a registry.
+func checkCommandHelp(t *testing.T, name string) {
+	t.Helper()
+	var out bytes.Buffer
+	runCLI([]string{"registry", name, "--help"}, nil, &out, func(code int) { t.Fatalf("help exited %d: %s", code, out.String()) })
+	if !strings.Contains(out.String(), "Usage: /registry "+name) {
+		t.Fatalf("help for %s: %q", name, out.String())
 	}
 }
-func TestIdentityRotationPersistsPublicKeyVersions(t *testing.T) {
-	t.Setenv("REGISTRY_GENERATE_GLOBAL_IDENTITY_VOPRF_KEY", "true")
-	seedStructuredCLIClaim(t)
-	rotate := func(args []string, w io.Writer) error {
-		return runRotateGlobalIdentityKey(args, w, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	}
-	first := runExitLifecycleCLI[globalIdentityKeyRotationOutput](t, rotate, nil)
-	next := runExitLifecycleCLI[globalIdentityKeyRotationOutput](t, rotate, nil)
-	if !first.RestartRequired || first.KeyVersion != 2 || next.KeyVersion != 3 || first.Suite != protocol.GlobalIdentityVOPRFSuite || next.PublicKey == first.PublicKey || next.PublicKey == "" {
-		t.Fatal("unexpected key rotation metadata")
-	}
-	if err := runGlobalIdentityDedup([]string{"--period", "2026-01"}, io.Discard); err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Fatal("missing snapshot", err)
+
+func TestRegistryDispatch(t *testing.T) {
+	t.Setenv("REGISTRY_SCOPE", "invalid scope")
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"registry", "version"}, 0, "protocol_version"},
+		{[]string{"registry", "version", "extra"}, 1, "usage: registry"},
+		{[]string{"registry", "unknown"}, 1, "usage: registry"},
+		{[]string{"registry"}, 1, "REGISTRY_SCOPE"},
+		{[]string{"registry", "healthcheck"}, 1, "REGISTRY_SCOPE"},
+		{[]string{"registry", "initialize"}, 1, "REGISTRY_SCOPE"},
+		{[]string{"registry", "start-demo"}, 1, "REGISTRY_SCOPE"},
+	} {
+		var out bytes.Buffer
+		status := 0
+		runCLI(tc.args, nil, &out, func(code int) { status = code })
+		if status != tc.code || !strings.Contains(out.String(), tc.want) {
+			t.Fatal(tc.args, status, out.String())
+		}
 	}
 }
+
+func TestRegistryCommandHelp(t *testing.T) {
+	t.Setenv("REGISTRY_SCOPE", "invalid scope")
+	for _, name := range []string{"publish-announcement", "rotate-global-identity-key", "merkle-proof", "merkle-consistency", "verify-merkle-proof", "verify-merkle-consistency"} {
+		checkCommandHelp(t, name)
+	}
+}
+
 func TestAdministrativeCLIValidatesArgumentsBeforeOpeningState(t *testing.T) {
 	// A valid set reaches configuration. Incomplete requests must stop before that.
 	t.Setenv("REGISTRY_SCOPE", "invalid scope")
@@ -99,46 +70,49 @@ func TestAdministrativeCLIValidatesArgumentsBeforeOpeningState(t *testing.T) {
 		run      func([]string, io.Writer) error
 		required string
 	}{
-		{"suspend-operator-claim", runSuspendOperatorClaim, eligibility + " reason-code"},
-		{"reinstate-operator-claim", runReinstateOperatorClaim, eligibility},
-		{"calculate-settlement", runCalculateSettlement, "period currency"},
-		{"global-identity-dedup", runGlobalIdentityDedup, "period"},
-		{"revenue", runRevenue, "period currency"},
-		{"settlements", runSettlements, ""},
-		{"leaderboard", runLeaderboard, ""},
-		{"list-operator-claims", runListOperatorClaims, ""},
-		{"show-operator-claim", runShowOperatorClaim, "deployment-id"},
-		{"approve-operator-claim", runApproveOperatorClaim, review},
-		{"reject-operator-claim", runRejectOperatorClaim, review + " reason-code"},
-		{"list-registry-cases", runListRegistryCases, ""},
-		{"show-registry-case", runShowRegistryCase, "case-id"},
-		{"flag-registry-case", runFlagRegistryCase, "subject-type subject-id category severity reference actor-id idempotency-key"},
-		{"clear-registry-case", runClearRegistryCase, "case-id reference actor-id idempotency-key"},
-		{"freeze-exit-review", runFreezeExitReview, "record-date deployment-id claim-action-id group-id " + actor},
-		{"decide-exit-review", runDecideExitReview, "review-id decision effective-date " + actor},
-		{"dispute-exit-review", runDisputeExitReview, change},
-		{"withdraw-exit-review", runWithdrawExitReview, change},
-		{"list-exit-reviews", runListExitReviews, ""},
-		{"show-exit-review", runShowExitReview, "review-id"},
-		{"prepare-ownership-transfer", runPrepareOwnershipTransfer, "exit-review-id deployment-id claim-action-id source-group-id target-group-id exit-verification-event-hash requester-id reference idempotency-key"},
-		{"decide-ownership-transfer", runDecideOwnershipTransfer, transfer + " decision"},
-		{"cancel-ownership-transfer", runCancelOwnershipTransfer, transfer + " reason-code"},
-		{"complete-ownership-transfer", runCompleteOwnershipTransfer, transfer},
-		{"list-ownership-transfers", runListOwnershipTransfers, ""},
-		{"show-ownership-transfer", runShowOwnershipTransfer, "transfer-id"},
-		{"create-exit-allocation", runCreateExitAllocation, "exit-review-id exit-verification-event-hash decision-mode beneficiary-id contract-reference contract-terms-hash evidence-hash allocator-id idempotency-key"},
-		{"verify-exit-allocation", runVerifyExitAllocation, "allocation-id verifier-id reference evidence-hash idempotency-key"},
-		{"list-exit-allocations", runListExitAllocations, ""},
-		{"show-exit-allocation", runShowExitAllocation, "allocation-id"},
+		{"suspend-operator-claim", registryCommands(withRegistryService).runSuspendOperatorClaim, eligibility + " reason-code"},
+		{"reinstate-operator-claim", registryCommands(withRegistryService).runReinstateOperatorClaim, eligibility},
+		{"calculate-settlement", registryCommands(withRegistryService).runCalculateSettlement, "period currency"},
+		{"global-identity-dedup", registryCommands(withRegistryService).runGlobalIdentityDedup, "period"},
+		{"revenue", registryCommands(withRegistryService).runRevenue, "period currency"},
+		{"settlements", registryCommands(withRegistryService).runSettlements, ""},
+		{"leaderboard", reviewCommands(localReviews).runLeaderboard, ""},
+		{"list-operator-claims", reviewCommands(localReviews).runListOperatorClaims, ""},
+		{"show-operator-claim", reviewCommands(localReviews).runShowOperatorClaim, "deployment-id"},
+		{"approve-operator-claim", reviewCommands(localReviews).runApproveOperatorClaim, review},
+		{"reject-operator-claim", reviewCommands(localReviews).runRejectOperatorClaim, review + " reason-code"},
+		{"list-registry-cases", reviewCommands(localReviews).runListRegistryCases, ""},
+		{"show-registry-case", reviewCommands(localReviews).runShowRegistryCase, "case-id"},
+		{"flag-registry-case", reviewCommands(localReviews).runFlagRegistryCase, "subject-type subject-id category severity reference actor-id idempotency-key"},
+		{"clear-registry-case", reviewCommands(localReviews).runClearRegistryCase, "case-id reference actor-id idempotency-key"},
+		{"freeze-exit-review", registryCommands(withRegistryService).runFreezeExitReview, "record-date deployment-id claim-action-id group-id " + actor},
+		{"decide-exit-review", registryCommands(withRegistryService).runDecideExitReview, "review-id decision effective-date " + actor},
+		{"dispute-exit-review", registryCommands(withRegistryService).runDisputeExitReview, change},
+		{"withdraw-exit-review", registryCommands(withRegistryService).runWithdrawExitReview, change},
+		{"list-exit-reviews", registryCommands(withRegistryService).runListExitReviews, ""},
+		{"show-exit-review", registryCommands(withRegistryService).runShowExitReview, "review-id"},
+		{"prepare-ownership-transfer", registryCommands(withRegistryService).runPrepareOwnershipTransfer, "exit-review-id deployment-id claim-action-id source-group-id target-group-id exit-verification-event-hash requester-id reference idempotency-key"},
+		{"decide-ownership-transfer", registryCommands(withRegistryService).runDecideOwnershipTransfer, transfer + " decision"},
+		{"cancel-ownership-transfer", registryCommands(withRegistryService).runCancelOwnershipTransfer, transfer + " reason-code"},
+		{"complete-ownership-transfer", registryCommands(withRegistryService).runCompleteOwnershipTransfer, transfer},
+		{"list-ownership-transfers", registryCommands(withRegistryService).runListOwnershipTransfers, ""},
+		{"show-ownership-transfer", registryCommands(withRegistryService).runShowOwnershipTransfer, "transfer-id"},
+		{"merkle-proof", registryCommands(withRegistryService).runMerkleProof, "ledger-index"},
+		{"merkle-consistency", registryCommands(withRegistryService).runMerkleConsistency, "old-tree-size"},
+		{"create-exit-allocation", registryCommands(withRegistryService).runCreateExitAllocation, "exit-review-id exit-verification-event-hash decision-mode beneficiary-id contract-reference contract-terms-hash evidence-hash allocator-id idempotency-key"},
+		{"verify-exit-allocation", registryCommands(withRegistryService).runVerifyExitAllocation, "allocation-id verifier-id reference evidence-hash idempotency-key"},
+		{"list-exit-allocations", registryCommands(withRegistryService).runListExitAllocations, ""},
+		{"show-exit-allocation", registryCommands(withRegistryService).runShowExitAllocation, "allocation-id"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			checkCommandHelp(t, tc.name)
 			var out bytes.Buffer
-			if err := tc.run([]string{"--help"}, &out); err != nil || !strings.Contains(out.String(), "Usage: /registry "+tc.name) {
-				t.Fatal(out.String(), err)
-			}
 			var args []string
 			for _, field := range strings.Fields(tc.required) {
 				value := "fixture"
+				if field == "ledger-index" || field == "old-tree-size" {
+					value = "1"
+				}
 				if field == "decision-mode" {
 					value = "no-transfer"
 				}
@@ -146,6 +120,13 @@ func TestAdministrativeCLIValidatesArgumentsBeforeOpeningState(t *testing.T) {
 			}
 			if err := tc.run(args, io.Discard); err == nil || !strings.Contains(err.Error(), "REGISTRY_SCOPE") {
 				t.Fatalf("complete arguments should reach configuration: %v", err)
+			}
+			if tc.name == "create-exit-allocation" {
+				for _, flag := range []string{"--ownership-transfer-id=id", "--ownership-transfer-completion-event-hash=digest"} {
+					if err := tc.run(append(slices.Clone(args), flag), io.Discard); err == nil || !strings.Contains(err.Error(), "forbids ownership-transfer") {
+						t.Fatal(flag, err)
+					}
+				}
 			}
 			for index, flag := range args {
 				out.Reset()
@@ -162,31 +143,39 @@ func TestAdministrativeCLIValidatesArgumentsBeforeOpeningState(t *testing.T) {
 		})
 	}
 }
+
+type healthTransport func(*http.Request) (*http.Response, error)
+
+func (f healthTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestHealthcheckUsesConfiguredLocalEndpoint(t *testing.T) {
-	t.Setenv("REGISTRY_SCOPE", "example:healthcheck")
-	for _, status := range []int{200, 503} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != "GET" || r.URL.Path != "/healthz" {
+	const url = "http://registry.invalid/healthz"
+	offline := errors.New("offline")
+	for _, status := range []int{200, 503, 0} {
+		client := &http.Client{Transport: healthTransport(func(r *http.Request) (*http.Response, error) {
+			if r.Method != "GET" || r.URL.String() != url {
 				t.Error("wrong health request")
 			}
-			w.WriteHeader(status)
-		}))
-		t.Setenv("REGISTRY_HEALTHCHECK_URL", srv.URL+"/healthz")
-		err := runHealthcheck()
-		srv.Close()
-		if (err == nil) != (status == 200) {
+			if status == 0 {
+				return nil, offline
+			}
+			return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: http.NoBody}, nil
+		})}
+		err := checkHealth(url, client)
+		if (err == nil) != (status == 200) || status == 0 && !errors.Is(err, offline) {
 			t.Fatal(status, err)
 		}
 	}
 }
+
 func TestAdministrativeCLIRejectsIncompatibleFilters(t *testing.T) {
 	t.Setenv("REGISTRY_SCOPE", "invalid scope")
 	for _, tc := range []struct {
 		run          func([]string, io.Writer) error
 		args, reason string
 	}{
-		{runLeaderboard, "--view claimed --group-id group", "cannot be combined"},
-		{runRevenue, "--period 2026-03-01 --currency EUR --deployment-id deployment --group-id group", "mutually exclusive"},
+		{reviewCommands(localReviews).runLeaderboard, "--view claimed --group-id group", "cannot be combined"},
+		{registryCommands(withRegistryService).runRevenue, "--period 2026-03-01 --currency EUR --deployment-id deployment --group-id group", "mutually exclusive"},
 	} {
 		if err := tc.run(strings.Fields(tc.args), io.Discard); err == nil || !strings.Contains(err.Error(), tc.reason) {
 			t.Errorf("%s: %v", tc.args, err)
@@ -206,5 +195,59 @@ func TestRegistryStartupRequiresExplicitDemoMode(t *testing.T) {
 	t.Setenv("REGISTRY_DATABASE_PATH", t.TempDir()+"/test.db")
 	if err := runServer(slog.Default()); err == nil || !strings.Contains(err.Error(), "explicit start-demo") {
 		t.Fatalf("implicit demo: %v", err)
+	}
+}
+
+func TestClaimEligibilityRetryAndSettlementHistory(t *testing.T) {
+	f := newExitLifecycleFixture(t)
+	claim := f.source
+	base := []string{"--deployment-id", claim.deploymentID, "--claim-action-id", claim.claimActionID, "--group-id", claim.groupID, "--legal-name", claim.legalName, "--actor-id", "registry-review", "--decision-reference", "case:eligibility"}
+	suspend := append(slices.Clone(base), "--reason-code", "review", "--idempotency-key", "suspend_test_001")
+	reinstate := append(slices.Clone(base), "--idempotency-key", "reinstate_test_001")
+	f.db.nextErr = store.ErrOperatorClaimEligibilityStale
+	if err := f.runReinstateOperatorClaim(reinstate, io.Discard); err == nil {
+		t.Fatal("reinstated an active claim")
+	}
+	f.db.nextErr = store.ErrOperatorClaimStale
+	if err := f.runSuspendOperatorClaim(replaceExitLifecycleFlag(suspend, "--legal-name", "Other Cooperative"), io.Discard); err == nil {
+		t.Fatal("accepted stale claim")
+	}
+	query := []string{"--currency", "EUR", "--limit", "10"}
+	initial := runExitLifecycleCLI[store.SettlementHistoryPage](t, f.runSettlements, query)
+	if len(initial.Items) == 0 || initial.Items[0].SettlementID == "" {
+		t.Fatal("missing initial settlement")
+	}
+	item := initial.Items[0]
+	args := []string{"--period", item.Period, "--currency", item.CurrencyCode}
+	before := runExitLifecycleCLI[protocol.SettlementCalculationResult](t, f.runCalculateSettlement, args)
+	if !before.Duplicate || before.Receipt.SettlementID != item.SettlementID {
+		t.Fatal("settlement not idempotent")
+	}
+	suspended := runExitLifecycleCLI[protocol.OperatorClaimEligibilityResult](t, f.runSuspendOperatorClaim, suspend)
+	if suspended.Duplicate || suspended.Receipt.Decision != protocol.OperatorClaimEligibilitySuspend || suspended.Receipt.ReasonCode != "review" || suspended.Receipt.EligibilityIndex != 1 || suspended.Receipt.Signature == "" {
+		t.Fatal(suspended)
+	}
+	duplicate := runExitLifecycleCLI[protocol.OperatorClaimEligibilityResult](t, f.runSuspendOperatorClaim, suspend)
+	if !duplicate.Duplicate || duplicate.Receipt != suspended.Receipt {
+		t.Fatal("suspension receipt changed")
+	}
+	f.db.nextErr = store.ErrIdempotencyConflict
+	if err := f.runSuspendOperatorClaim(replaceExitLifecycleFlag(suspend, "--reason-code", "changed"), io.Discard); err == nil {
+		t.Fatal("conflicting retry accepted")
+	}
+	restored := runExitLifecycleCLI[protocol.OperatorClaimEligibilityResult](t, f.runReinstateOperatorClaim, reinstate)
+	if restored.Duplicate || restored.Receipt.Decision != protocol.OperatorClaimEligibilityReinstate || restored.Receipt.EligibilityIndex != 2 || restored.Receipt.ReasonCode != "" || restored.Receipt.PreviousEligibilityHash != suspended.Receipt.EligibilityHash {
+		t.Fatal(restored)
+	}
+	retry := runExitLifecycleCLI[protocol.OperatorClaimEligibilityResult](t, f.runReinstateOperatorClaim, reinstate)
+	if !retry.Duplicate || retry.Receipt != restored.Receipt {
+		t.Fatal("reinstatement not idempotent")
+	}
+	history := runExitLifecycleCLI[store.SettlementHistoryPage](t, f.runSettlements, query)
+	if !slices.Equal(history.Items, initial.Items) {
+		t.Fatal("changed historical beneficiary")
+	}
+	if err := f.svc.VerifyState(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }

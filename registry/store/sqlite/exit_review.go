@@ -110,11 +110,6 @@ type exitReviewState struct {
 	LatestAcceptedAt    string
 }
 
-type exitReviewQueryer interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
 func (sqliteStore *Store) FreezeExitReview(
 	ctx context.Context,
 	input store.ExitReviewFreezeInput,
@@ -355,6 +350,10 @@ func (sqliteStore *Store) ExitReviews(
 	ctx context.Context,
 	query store.ExitReviewQuery,
 ) (store.ExitReviewPage, error) {
+	capacity, err := pageCapacity(query.Limit)
+	if err != nil {
+		return store.ExitReviewPage{}, err
+	}
 	arguments := []any{}
 	where := "WHERE rank = 1"
 	if query.Status != "" {
@@ -408,7 +407,7 @@ func (sqliteStore *Store) ExitReviews(
 		return store.ExitReviewPage{}, fmt.Errorf("list exit review query rows: %w", err)
 	}
 	defer rows.Close()
-	states := make([]exitReviewState, 0, query.Limit+1)
+	states := make([]exitReviewState, 0, capacity+1)
 	for rows.Next() {
 		state, scanErr := scanExitReviewState(rows)
 		if scanErr != nil {
@@ -419,10 +418,7 @@ func (sqliteStore *Store) ExitReviews(
 	if err := rows.Err(); err != nil {
 		return store.ExitReviewPage{}, fmt.Errorf("iterate exit review query rows: %w", err)
 	}
-	if err := rows.Close(); err != nil {
-		return store.ExitReviewPage{}, fmt.Errorf("close exit review query rows: %w", err)
-	}
-	page := store.ExitReviewPage{Items: make([]store.ExitReview, 0, query.Limit)}
+	page := store.ExitReviewPage{Items: make([]store.ExitReview, 0, min(len(states), query.Limit))}
 	if len(states) > query.Limit {
 		page.NextEventIndex = states[query.Limit-1].EventIndex
 		states = states[:query.Limit]
@@ -472,7 +468,7 @@ func freezeExitReviewRecordTx(
 		return store.ExitReviewRecord{}, store.ErrInconsistentState
 	}
 	endExclusive := day.AddDate(0, 0, 1).UTC().Format(time.RFC3339)
-	auditIndex, auditHash, err := exitReviewAuditBoundaryTx(ctx, tx, endExclusive)
+	auditIndex, auditHash, err := operatorAuditBoundaryBefore(ctx, tx, endExclusive)
 	if err != nil {
 		return store.ExitReviewRecord{}, err
 	}
@@ -596,118 +592,61 @@ func exitReviewMembersAtBoundaryTx(
 		}
 		return nil, "", fmt.Errorf("read exit target claim submission: %w", err)
 	}
+	// Fetch the evidence for every member in the same snapshot. A missing
+	// mandatory audit row must fail the scan, not silently drop a member.
 	rows, err := tx.QueryContext(
 		ctx,
 		leaderboardStateCTE+`
 		SELECT
-			deployment_id,
-			claim_action_id,
-			claim_state,
-			eligibility_state,
-			eligible
-		FROM memberships
-		WHERE group_id = ?
-		  AND active = 1
-		  AND claimed = 1
-		ORDER BY deployment_id`,
-		auditIndex,
-		int64(0),
-		reviewIndex,
-		eligibilityIndex,
-		transferEventIndex,
-		input.RecordDate,
-		"",
-		"",
+			m.deployment_id, m.claim_action_id, m.claim_state, m.eligibility_state, m.eligible,
+			a.audit_index, a.audit_hash,
+			COALESCE(r.review_index, 0), COALESCE(r.review_hash, ?),
+			COALESCE(e.eligibility_index, 0), COALESCE(e.eligibility_hash, ?)
+		FROM memberships m
+		LEFT JOIN operator_audit_events a
+		  ON a.action_id = m.claim_action_id AND a.audit_index <= (SELECT audit_bound FROM bounds)
+		LEFT JOIN operator_claim_reviews r
+		  ON r.claim_action_id = m.claim_action_id AND r.review_index <= (SELECT review_bound FROM bounds)
+		LEFT JOIN operator_claim_eligibility_events e ON e.eligibility_index = (
+			SELECT eligibility_index FROM operator_claim_eligibility_events
+			WHERE claim_action_id = m.claim_action_id
+			  AND eligibility_index <= (SELECT eligibility_bound FROM bounds)
+			ORDER BY eligibility_index DESC LIMIT 1
+		)
+		WHERE m.group_id = ? AND m.active = 1 AND m.claimed = 1
+		ORDER BY m.deployment_id`,
+		auditIndex, int64(0), reviewIndex, eligibilityIndex, transferEventIndex,
+		input.RecordDate, "", "",
+		protocol.OperatorClaimReviewZeroHash, protocol.OperatorClaimEligibilityZeroHash,
 		input.GroupID,
 	)
 	if err != nil {
 		return nil, "", fmt.Errorf("read exit review membership boundary: %w", err)
 	}
 	defer rows.Close()
-	type membership struct {
-		deploymentID     string
-		claimActionID    string
-		claimState       string
-		eligibilityState string
-		eligible         bool
-	}
-	raw := make([]membership, 0)
+	var members []store.ExitReviewDeployment
 	targetFound := false
 	for rows.Next() {
-		var member membership
+		member := store.ExitReviewDeployment{MemberOrder: int64(len(members))}
+		var eligible bool
 		if err := rows.Scan(
-			&member.deploymentID,
-			&member.claimActionID,
-			&member.claimState,
-			&member.eligibilityState,
-			&member.eligible,
+			&member.DeploymentID, &member.ClaimActionID, &member.ClaimState, &member.EligibilityState, &eligible,
+			&member.ClaimAuditIndex, &member.ClaimAuditHash, &member.ReviewIndex, &member.ReviewHash,
+			&member.EligibilityIndex, &member.EligibilityHash,
 		); err != nil {
 			return nil, "", fmt.Errorf("scan exit review membership boundary: %w", err)
 		}
-		if member.deploymentID == input.TargetDeploymentID &&
-			member.claimActionID == input.ClaimActionID &&
-			member.eligible {
+		if member.DeploymentID == input.TargetDeploymentID &&
+			member.ClaimActionID == input.ClaimActionID && eligible {
 			targetFound = true
 		}
-		raw = append(raw, member)
+		members = append(members, member)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, "", fmt.Errorf("iterate exit review membership boundary: %w", err)
 	}
-	if err := rows.Close(); err != nil {
-		return nil, "", fmt.Errorf("close exit review membership boundary: %w", err)
-	}
-	if !targetFound || len(raw) == 0 {
+	if !targetFound {
 		return nil, "", store.ErrExitReviewClaimBoundary
-	}
-	members := make([]store.ExitReviewDeployment, 0, len(raw))
-	for index, rawMember := range raw {
-		member := store.ExitReviewDeployment{
-			MemberOrder:      int64(index),
-			DeploymentID:     rawMember.deploymentID,
-			ClaimActionID:    rawMember.claimActionID,
-			ClaimState:       rawMember.claimState,
-			EligibilityState: rawMember.eligibilityState,
-			ReviewHash:       protocol.OperatorClaimReviewZeroHash,
-			EligibilityHash:  protocol.OperatorClaimEligibilityZeroHash,
-		}
-		if err := tx.QueryRowContext(ctx, `
-			SELECT audit_index, audit_hash
-			FROM operator_audit_events
-			WHERE action_id = ?
-			  AND audit_index <= ?`,
-			member.ClaimActionID,
-			auditIndex,
-		).Scan(&member.ClaimAuditIndex, &member.ClaimAuditHash); err != nil {
-			return nil, "", fmt.Errorf("read exit member claim boundary: %w", err)
-		}
-		err := tx.QueryRowContext(ctx, `
-			SELECT review_index, review_hash
-			FROM operator_claim_reviews
-			WHERE claim_action_id = ?
-			  AND review_index <= ?
-			ORDER BY review_index DESC
-			LIMIT 1`,
-			member.ClaimActionID,
-			reviewIndex,
-		).Scan(&member.ReviewIndex, &member.ReviewHash)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, "", fmt.Errorf("read exit member review boundary: %w", err)
-		}
-		err = tx.QueryRowContext(ctx, `
-			SELECT eligibility_index, eligibility_hash
-			FROM operator_claim_eligibility_events
-			WHERE claim_action_id = ?
-			  AND eligibility_index <= ?
-			ORDER BY eligibility_index DESC
-			LIMIT 1`,
-			member.ClaimActionID,
-			eligibilityIndex,
-		).Scan(&member.EligibilityIndex, &member.EligibilityHash)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, "", fmt.Errorf("read exit member eligibility boundary: %w", err)
-		}
-		members = append(members, member)
 	}
 	return members, legalName, nil
 }
@@ -782,14 +721,14 @@ func exitReviewSettlementsAtBoundaryTx(
 	return boundaries, throughSettlementLedgerIndex, nil
 }
 
-func exitReviewAuditBoundaryTx(
+func operatorAuditBoundaryBefore(
 	ctx context.Context,
-	tx *sql.Tx,
+	q queryRower,
 	endExclusive string,
 ) (int64, string, error) {
 	var index int64
 	hash := protocol.OperatorAuditZeroHash
-	err := tx.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT audit_index, audit_hash
 		FROM operator_audit_events
 		WHERE accepted_at < ?
@@ -801,7 +740,7 @@ func exitReviewAuditBoundaryTx(
 		return 0, hash, nil
 	}
 	if err != nil {
-		return 0, "", fmt.Errorf("read exit operator-audit boundary: %w", err)
+		return 0, "", fmt.Errorf("read operator audit boundary: %w", err)
 	}
 	return index, hash, nil
 }
@@ -1028,7 +967,7 @@ func insertExitReviewStateTx(
 
 func exitReviewByIDQuery(
 	ctx context.Context,
-	queryer exitReviewQueryer,
+	queryer sqlQueryer,
 	reviewID string,
 ) (store.ExitReview, error) {
 	record, err := exitReviewRecordByID(ctx, queryer, reviewID)
@@ -1051,9 +990,31 @@ func exitReviewByIDQuery(
 	return result, err
 }
 
+// Transfers and final allocations must refer to the latest verification
+// in both the signed history and its current status row.
+func verifiedExitReviewTx(ctx context.Context, tx *sql.Tx, reviewID, hash string, boundaryErr error) (store.ExitReview, store.ExitReviewEvent, error) {
+	review, err := exitReviewByIDQuery(ctx, tx, reviewID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			err = boundaryErr
+		}
+		return store.ExitReview{}, store.ExitReviewEvent{}, err
+	}
+	if review.Status != protocol.ExitReviewStatusEligible || review.LatestAction != protocol.ExitReviewActionVerify ||
+		review.LatestEventHash != hash || len(review.Events) == 0 {
+		return store.ExitReview{}, store.ExitReviewEvent{}, boundaryErr
+	}
+	event := review.Events[len(review.Events)-1]
+	if event.ReviewID != reviewID || event.EventIndex != review.LatestEventIndex || event.EventHash != hash ||
+		event.Action != review.LatestAction || event.ResultingStatus != review.Status || event.RecordHash != review.Record.RecordHash {
+		return store.ExitReview{}, store.ExitReviewEvent{}, boundaryErr
+	}
+	return review, event, nil
+}
+
 func exitReviewRecordByID(
 	ctx context.Context,
-	queryer exitReviewQueryer,
+	queryer sqlQueryer,
 	reviewID string,
 ) (store.ExitReviewRecord, error) {
 	record, err := scanExitReviewRecord(queryer.QueryRowContext(
@@ -1064,16 +1025,18 @@ func exitReviewRecordByID(
 	if err != nil {
 		return store.ExitReviewRecord{}, err
 	}
-	record.Deployments, err = exitReviewMembersQuery(ctx, queryer, reviewID)
-	if err != nil {
-		return store.ExitReviewRecord{}, err
-	}
-	record.Settlements, err = exitReviewSettlementBoundariesQuery(
-		ctx,
-		queryer,
-		reviewID,
-	)
+	err = loadExitReviewDetails(ctx, queryer, &record)
 	return record, err
+}
+
+func loadExitReviewDetails(ctx context.Context, queryer sqlQueryer, record *store.ExitReviewRecord) error {
+	var err error
+	record.Deployments, err = exitReviewMembersQuery(ctx, queryer, record.ReviewID)
+	if err != nil {
+		return err
+	}
+	record.Settlements, err = exitReviewSettlementBoundariesQuery(ctx, queryer, record.ReviewID)
+	return err
 }
 
 func exitReviewByClaimTx(
@@ -1224,7 +1187,7 @@ func scanExitReviewState(scanner rowScanner) (exitReviewState, error) {
 
 func exitReviewMembersQuery(
 	ctx context.Context,
-	queryer exitReviewQueryer,
+	queryer sqlQueryer,
 	reviewID string,
 ) ([]store.ExitReviewDeployment, error) {
 	rows, err := queryer.QueryContext(ctx, `
@@ -1270,7 +1233,7 @@ func exitReviewMembersQuery(
 
 func exitReviewSettlementBoundariesQuery(
 	ctx context.Context,
-	queryer exitReviewQueryer,
+	queryer sqlQueryer,
 	reviewID string,
 ) ([]store.ExitReviewSettlementBoundary, error) {
 	rows, err := queryer.QueryContext(ctx, `
@@ -1312,7 +1275,7 @@ func exitReviewSettlementBoundariesQuery(
 
 func exitReviewEventsByReviewQuery(
 	ctx context.Context,
-	queryer exitReviewQueryer,
+	queryer sqlQueryer,
 	reviewID string,
 ) ([]store.ExitReviewEvent, error) {
 	rows, err := queryer.QueryContext(

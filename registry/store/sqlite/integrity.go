@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/base64"
 	"fmt"
 	"strings"
@@ -11,6 +12,64 @@ import (
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
 	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
+
+type sqlQueryer interface {
+	queryRower
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// Materialize the ordered records before dependent reads so a single
+// connection can serve the entire audit, including read-only transactions.
+func readAuditRows[T any](ctx context.Context, source sqlQueryer, name, query string, scan func(rowScanner) (T, error)) ([]T, error) {
+	rows, err := source.QueryContext(ctx, query)
+	if err != nil {
+		return nil, inconsistent("read "+name, err)
+	}
+	defer rows.Close()
+	result := make([]T, 0, 2)
+	for rows.Next() {
+		record, err := scan(rows)
+		if err != nil {
+			return nil, inconsistent("scan "+name, err)
+		}
+		result = append(result, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, inconsistent("iterate "+name, err)
+	}
+	return result, nil
+}
+
+// The event verifier requires a gap-free sequence starting at one. Compare
+// its states in order so an extra or repeated row cannot cover a missing one.
+func verifyEventStates[T comparable](ctx context.Context, source sqlQueryer, name, query string, scan func(rowScanner) (T, error), expected []T) error {
+	rows, err := source.QueryContext(ctx, query+" ORDER BY event_index")
+	if err != nil {
+		return inconsistent("read "+name+" query rows", err)
+	}
+	defer rows.Close()
+	count, firstMismatch := 0, 0
+	for rows.Next() {
+		actual, err := scan(rows)
+		if err != nil {
+			return inconsistent("scan "+name+" query row", err)
+		}
+		if firstMismatch == 0 && count < len(expected) && actual != expected[count] {
+			firstMismatch = count + 1
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return inconsistent("iterate "+name+" query rows", err)
+	}
+	if count != len(expected) {
+		return inconsistentMessage("%s query row count is %d, expected %d", name, count, len(expected))
+	}
+	if firstMismatch != 0 {
+		return inconsistentMessage("%s query row %d does not match its event", name, firstMismatch)
+	}
+	return nil
+}
 
 type verifiedDeployment struct {
 	record    store.Deployment
@@ -31,33 +90,15 @@ type verifiedRevenueBatch struct {
 	requestSignature []byte
 }
 
-type persistedIdempotency struct {
-	signer         string
-	idempotencyKey string
-	payloadHash    string
-	resultType     string
-	resultID       string
-}
-
-type persistedNonceProof struct {
-	signer           string
-	nonce            string
-	requestHash      string
-	idempotencyKey   string
-	payloadHash      string
-	requestTimestamp string
-	requestSignature []byte
-	resultType       string
-	resultID         string
-	acceptedAt       string
-}
-
 func (sqliteStore *Store) VerifyRecords(
 	ctx context.Context,
 	registryPublicKey ed25519.PublicKey,
 	registryKeyID string,
 	registryScope string,
 ) error {
+	if len(registryPublicKey) != ed25519.PublicKeySize {
+		return inconsistentMessage("record verification has an invalid registry public key")
+	}
 	deployments, err := sqliteStore.verifyDeployments(
 		ctx,
 		registryPublicKey,
@@ -87,24 +128,11 @@ func (sqliteStore *Store) VerifyRecords(
 	if err != nil {
 		return err
 	}
-	if err := sqliteStore.verifyIdempotencyRecords(
-		ctx,
-		deployments,
-		batches,
-		revenueBatches,
-	); err != nil {
+	requests, err := sqliteStore.verifiedRequests(ctx, deployments, batches, revenueBatches)
+	if err != nil {
 		return err
 	}
-	if err := sqliteStore.verifyNonceRecords(
-		ctx,
-		deployments,
-		batches,
-		revenueBatches,
-		registryScope,
-	); err != nil {
-		return err
-	}
-	return nil
+	return sqliteStore.verifyNonceRecords(ctx, requests, registryScope)
 }
 
 func (sqliteStore *Store) verifyDeployments(
@@ -155,11 +183,7 @@ func (sqliteStore *Store) verifyDeployments(
 		records = append(records, deployment)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, inconsistent("iterate deployments for verification", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent("close deployment verification rows", err)
 	}
 
 	verified := make(map[string]verifiedDeployment, len(records))
@@ -168,11 +192,11 @@ func (sqliteStore *Store) verifyDeployments(
 			return nil, inconsistentMessage("deployment has malformed ID %q", deployment.DeploymentID)
 		}
 		encodedKey := base64.StdEncoding.EncodeToString(deployment.PublicKeyDER)
-		publicKey, canonicalDER, err := protocol.ParsePublicKey(encodedKey)
-		if err != nil || len(canonicalDER) != len(deployment.PublicKeyDER) {
+		publicKey, _, err := protocol.ParsePublicKey(encodedKey)
+		if err != nil {
 			return nil, inconsistentMessage("deployment %s has an invalid public key", deployment.DeploymentID)
 		}
-		fingerprint := protocol.PublicKeyFingerprint(canonicalDER)
+		fingerprint := protocol.PublicKeyFingerprint(deployment.PublicKeyDER)
 		if fingerprint != deployment.PublicKeyFingerprint {
 			return nil, inconsistentMessage("deployment %s has an invalid public-key fingerprint", deployment.DeploymentID)
 		}
@@ -264,8 +288,9 @@ func (sqliteStore *Store) verifyBatches(
 			l.entry_hash,
 			l.accepted_at
 		FROM mau_batches b
-		JOIN ledger_entries l ON l.ledger_index = b.ledger_index
-		ORDER BY l.ledger_index`)
+		-- An orphan must reach the audit so a missing ledger row fails the scan.
+		LEFT JOIN ledger_entries l ON l.ledger_index = b.ledger_index
+		ORDER BY b.ledger_index`)
 	if err != nil {
 		return nil, inconsistent("read batches for verification", err)
 	}
@@ -320,11 +345,7 @@ func (sqliteStore *Store) verifyBatches(
 		verified[batch.record.BatchID] = batch
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, inconsistent("iterate batches for verification", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent("close batch verification rows", err)
 	}
 
 	var ledgerCount int
@@ -518,307 +539,153 @@ func (sqliteStore *Store) verifyQualifiedMAURevisions(ctx context.Context) error
 	return nil
 }
 
-func (sqliteStore *Store) verifyIdempotencyRecords(
-	ctx context.Context,
-	deployments map[string]verifiedDeployment,
-	batches map[string]verifiedBatch,
-	revenueBatches map[string]verifiedRevenueBatch,
-) error {
-	rows, err := sqliteStore.db.QueryContext(ctx, `
-		SELECT signer, idempotency_key, payload_hash, result_type, result_id
-		FROM idempotency_records`)
-	if err != nil {
-		return inconsistent("read idempotency records for verification", err)
-	}
-	records := make([]persistedIdempotency, 0)
-	for rows.Next() {
-		var record persistedIdempotency
-		if err := rows.Scan(
-			&record.signer,
-			&record.idempotencyKey,
-			&record.payloadHash,
-			&record.resultType,
-			&record.resultID,
-		); err != nil {
-			rows.Close()
-			return inconsistent("scan idempotency record for verification", err)
-		}
-		records = append(records, record)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return inconsistent("iterate idempotency records for verification", err)
-	}
-	if err := rows.Close(); err != nil {
-		return inconsistent("close idempotency verification rows", err)
-	}
-
-	foundInitial := make(map[string]bool)
-	for _, record := range records {
-		if !protocol.IsDigest(record.payloadHash) {
-			return inconsistentMessage("idempotency record %q has an invalid payload hash", record.idempotencyKey)
-		}
-		switch record.resultType {
-		case "deployment":
-			deployment, ok := deployments[record.resultID]
-			if !ok || deployment.record.PublicKeyFingerprint != record.signer {
-				return inconsistentMessage("idempotency record %q has an invalid deployment result", record.idempotencyKey)
-			}
-			if deployment.record.RegistrationIdempotencyKey == record.idempotencyKey {
-				if deployment.record.PayloadHash != record.payloadHash {
-					return inconsistentMessage("initial deployment idempotency record %q has an invalid payload", record.idempotencyKey)
-				}
-				foundInitial["deployment\x00"+record.resultID] = true
-			}
-		case "batch":
-			if batch, ok := batches[record.resultID]; ok {
-				if batch.record.DeploymentID != record.signer ||
-					batch.record.IdempotencyKey != record.idempotencyKey ||
-					batch.record.PayloadHash != record.payloadHash {
-					return inconsistentMessage("idempotency record %q has an invalid batch result", record.idempotencyKey)
-				}
-			} else if batch, ok := revenueBatches[record.resultID]; ok {
-				if batch.record.DeploymentID != record.signer ||
-					batch.record.IdempotencyKey != record.idempotencyKey ||
-					batch.record.PayloadHash != record.payloadHash {
-					return inconsistentMessage("idempotency record %q has an invalid revenue batch result", record.idempotencyKey)
-				}
-			} else {
-				return inconsistentMessage("idempotency record %q has an invalid batch result", record.idempotencyKey)
-			}
-			foundInitial["batch\x00"+record.resultID] = true
-		default:
-			return inconsistentMessage("idempotency record %q has an invalid result type", record.idempotencyKey)
-		}
-	}
-	for deploymentID := range deployments {
-		if !foundInitial["deployment\x00"+deploymentID] {
-			return inconsistentMessage("deployment %s is missing its initial idempotency record", deploymentID)
-		}
-	}
-	for batchID := range batches {
-		if !foundInitial["batch\x00"+batchID] {
-			return inconsistentMessage("batch %s is missing its idempotency record", batchID)
-		}
-	}
-	for batchID := range revenueBatches {
-		if !foundInitial["batch\x00"+batchID] {
-			return inconsistentMessage(
-				"revenue batch %s is missing its idempotency record",
-				batchID,
-			)
-		}
-	}
-	return nil
+type requestKey struct {
+	signer, idempotencyKey string
 }
 
-func (sqliteStore *Store) verifyNonceRecords(
-	ctx context.Context,
-	deployments map[string]verifiedDeployment,
-	batches map[string]verifiedBatch,
-	revenueBatches map[string]verifiedRevenueBatch,
-	registryScope string,
-) error {
-	idempotencyRows, err := sqliteStore.db.QueryContext(ctx, `
+type acceptedRequest struct {
+	payloadHash, resultType, resultID string
+	path                              string
+	publicKey                         ed25519.PublicKey
+	initialNonce, initialTimestamp    string
+	seen, initialSatisfied            bool
+}
+
+// Associate each accepted key with the exact result already verified above.
+// Additional registrations of the same public key may use new retry keys.
+func (s *Store) verifiedRequests(ctx context.Context, deployments map[string]verifiedDeployment,
+	batches map[string]verifiedBatch, revenue map[string]verifiedRevenueBatch,
+) (map[requestKey]*acceptedRequest, error) {
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT signer, idempotency_key, payload_hash, result_type, result_id
 		FROM idempotency_records`)
 	if err != nil {
-		return inconsistent("read nonce idempotency links for verification", err)
+		return nil, inconsistent("read idempotency records for verification", err)
 	}
-	idempotencyRecords := make(map[string]persistedIdempotency)
-	for idempotencyRows.Next() {
-		var record persistedIdempotency
-		if err := idempotencyRows.Scan(
-			&record.signer,
-			&record.idempotencyKey,
-			&record.payloadHash,
-			&record.resultType,
-			&record.resultID,
-		); err != nil {
-			idempotencyRows.Close()
-			return inconsistent("scan nonce idempotency link for verification", err)
+	defer rows.Close()
+	requests := make(map[requestKey]*acceptedRequest, len(deployments)+len(batches)+len(revenue))
+	for rows.Next() {
+		var k requestKey
+		var r acceptedRequest
+		if err := rows.Scan(&k.signer, &k.idempotencyKey, &r.payloadHash, &r.resultType, &r.resultID); err != nil {
+			return nil, inconsistent("scan idempotency record for verification", err)
 		}
-		idempotencyRecords[record.signer+"\x00"+record.idempotencyKey] = record
+		if !protocol.IsDigest(r.payloadHash) {
+			return nil, inconsistentMessage("idempotency record %q has an invalid payload hash", k.idempotencyKey)
+		}
+		if requests[k] != nil {
+			return nil, inconsistentMessage("duplicate idempotency record %q", k.idempotencyKey)
+		}
+		switch r.resultType {
+		case "deployment":
+			d, ok := deployments[r.resultID]
+			if !ok || d.record.PublicKeyFingerprint != k.signer {
+				return nil, inconsistentMessage("idempotency record %q has an invalid deployment result", k.idempotencyKey)
+			}
+			r.publicKey, r.path = d.publicKey, protocol.RegistrationPath
+			if k.idempotencyKey == d.record.RegistrationIdempotencyKey {
+				if d.record.PayloadHash != r.payloadHash {
+					return nil, inconsistentMessage("initial deployment idempotency record %q has an invalid payload", k.idempotencyKey)
+				}
+				r.initialNonce, r.initialTimestamp = d.record.RegistrationNonce, d.record.RegistrationTimestamp
+			} else {
+				r.initialSatisfied = true
+			}
+		case "batch":
+			d, ok := deployments[k.signer]
+			if !ok {
+				return nil, inconsistentMessage("idempotency record %q has an invalid batch result", k.idempotencyKey)
+			}
+			r.publicKey = d.publicKey
+			if b, ok := batches[r.resultID]; ok {
+				if b.record.DeploymentID != k.signer || b.record.IdempotencyKey != k.idempotencyKey || b.record.PayloadHash != r.payloadHash {
+					return nil, inconsistentMessage("idempotency record %q has an invalid batch result", k.idempotencyKey)
+				}
+				r.path, r.initialNonce, r.initialTimestamp = protocol.BatchPath, b.requestNonce, b.requestTimestamp
+			} else if b, ok := revenue[r.resultID]; ok {
+				if b.record.DeploymentID != k.signer || b.record.IdempotencyKey != k.idempotencyKey || b.record.PayloadHash != r.payloadHash {
+					return nil, inconsistentMessage("idempotency record %q has an invalid revenue batch result", k.idempotencyKey)
+				}
+				r.path, r.initialNonce, r.initialTimestamp = protocol.RevenueBatchPath, b.requestNonce, b.requestTimestamp
+			} else {
+				return nil, inconsistentMessage("idempotency record %q has an invalid batch result", k.idempotencyKey)
+			}
+		default:
+			return nil, inconsistentMessage("idempotency record %q has an invalid result type", k.idempotencyKey)
+		}
+		requests[k] = &r
 	}
-	if err := idempotencyRows.Err(); err != nil {
-		idempotencyRows.Close()
-		return inconsistent("iterate nonce idempotency links for verification", err)
+	if err := rows.Err(); err != nil {
+		return nil, inconsistent("iterate idempotency records for verification", err)
 	}
-	if err := idempotencyRows.Close(); err != nil {
-		return inconsistent("close nonce idempotency verification rows", err)
+	for id, d := range deployments {
+		r := requests[requestKey{d.record.PublicKeyFingerprint, d.record.RegistrationIdempotencyKey}]
+		if !r.matchesResult(id, protocol.RegistrationPath) {
+			return nil, inconsistentMessage("deployment %s is missing its initial idempotency record", id)
+		}
 	}
+	for id, b := range batches {
+		r := requests[requestKey{b.record.DeploymentID, b.record.IdempotencyKey}]
+		if !r.matchesResult(id, protocol.BatchPath) {
+			return nil, inconsistentMessage("batch %s is missing its idempotency record", id)
+		}
+	}
+	for id, b := range revenue {
+		r := requests[requestKey{b.record.DeploymentID, b.record.IdempotencyKey}]
+		if !r.matchesResult(id, protocol.RevenueBatchPath) {
+			return nil, inconsistentMessage("revenue batch %s is missing its idempotency record", id)
+		}
+	}
+	return requests, nil
+}
 
-	rows, err := sqliteStore.db.QueryContext(ctx, `
-		SELECT
-			signer,
-			nonce,
-			request_hash,
-			idempotency_key,
-			payload_hash,
-			request_timestamp,
-			request_signature,
-			result_type,
-			result_id,
-			accepted_at
+func (r *acceptedRequest) matchesResult(id, path string) bool {
+	return r != nil && r.resultID == id && r.path == path
+}
+
+// Verify every signature as the nonce rows arrive. A valid retry does not
+// substitute for the original signed request that created the result.
+func (s *Store) verifyNonceRecords(ctx context.Context, requests map[requestKey]*acceptedRequest, scope string) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT signer, nonce, request_hash, idempotency_key, payload_hash,
+		       request_timestamp, request_signature, result_type, result_id, accepted_at
 		FROM used_nonces`)
 	if err != nil {
 		return inconsistent("read nonces for verification", err)
 	}
-	proofs := make([]persistedNonceProof, 0)
+	defer rows.Close()
 	for rows.Next() {
-		var proof persistedNonceProof
-		if err := rows.Scan(
-			&proof.signer,
-			&proof.nonce,
-			&proof.requestHash,
-			&proof.idempotencyKey,
-			&proof.payloadHash,
-			&proof.requestTimestamp,
-			&proof.requestSignature,
-			&proof.resultType,
-			&proof.resultID,
-			&proof.acceptedAt,
-		); err != nil {
-			rows.Close()
+		var k requestKey
+		var nonce, hash, payload, stamp, kind, id, accepted string
+		var signature []byte
+		if err := rows.Scan(&k.signer, &nonce, &hash, &k.idempotencyKey, &payload, &stamp, &signature, &kind, &id, &accepted); err != nil {
 			return inconsistent("scan nonce for verification", err)
 		}
-		proofs = append(proofs, proof)
+		if !protocol.IsDigest(hash) || !protocol.IsDigest(payload) || !validPersistedTimestamp(stamp) || !validPersistedTimestamp(accepted) {
+			return inconsistentMessage("nonce %q has invalid persisted metadata", nonce)
+		}
+		r := requests[k]
+		if r == nil || r.payloadHash != payload || r.resultType != kind || r.resultID != id {
+			return inconsistentMessage("nonce %q has an invalid idempotency link", nonce)
+		}
+		message := protocol.CanonicalRequest("POST", r.path, protocol.Version, scope, k.signer, stamp, nonce, k.idempotencyKey, payload)
+		if hash != protocol.Digest(message) || !ed25519.Verify(r.publicKey, message, signature) {
+			return inconsistentMessage("nonce %q signed request proof verification failed", nonce)
+		}
+		r.seen = true
+		if nonce == r.initialNonce && stamp == r.initialTimestamp {
+			r.initialSatisfied = true
+		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return inconsistent("iterate nonces for verification", err)
 	}
-	if err := rows.Close(); err != nil {
-		return inconsistent("close nonce verification rows", err)
-	}
-
-	nonces := make(map[string]string, len(proofs))
-	seenIdempotency := make(map[string]bool)
-	for _, proof := range proofs {
-		if !protocol.IsDigest(proof.requestHash) ||
-			!protocol.IsDigest(proof.payloadHash) ||
-			!validPersistedTimestamp(proof.requestTimestamp) ||
-			!validPersistedTimestamp(proof.acceptedAt) {
-			return inconsistentMessage("nonce %q has invalid persisted metadata", proof.nonce)
+	for k, r := range requests {
+		if !r.seen {
+			return inconsistentMessage("idempotency record %q has no accepted nonce proof", k.idempotencyKey)
 		}
-		idempotencyKey := proof.signer + "\x00" + proof.idempotencyKey
-		idempotency, ok := idempotencyRecords[idempotencyKey]
-		if !ok ||
-			idempotency.payloadHash != proof.payloadHash ||
-			idempotency.resultType != proof.resultType ||
-			idempotency.resultID != proof.resultID {
-			return inconsistentMessage("nonce %q has an invalid idempotency link", proof.nonce)
-		}
-
-		var publicKey ed25519.PublicKey
-		var path string
-		switch proof.resultType {
-		case "deployment":
-			deployment, ok := deployments[proof.resultID]
-			if !ok || deployment.record.PublicKeyFingerprint != proof.signer {
-				return inconsistentMessage("nonce %q has an invalid deployment result", proof.nonce)
-			}
-			publicKey = deployment.publicKey
-			path = protocol.RegistrationPath
-		case "batch":
-			path = protocol.BatchPath
-			if batch, ok := batches[proof.resultID]; ok {
-				if batch.record.DeploymentID != proof.signer {
-					return inconsistentMessage("nonce %q has an invalid batch result", proof.nonce)
-				}
-			} else if batch, ok := revenueBatches[proof.resultID]; ok {
-				if batch.record.DeploymentID != proof.signer {
-					return inconsistentMessage("nonce %q has an invalid revenue batch result", proof.nonce)
-				}
-				path = protocol.RevenueBatchPath
-			} else {
-				return inconsistentMessage("nonce %q has an invalid batch result", proof.nonce)
-			}
-			deployment, ok := deployments[proof.signer]
-			if !ok {
-				return inconsistentMessage("nonce %q has an unknown deployment signer", proof.nonce)
-			}
-			publicKey = deployment.publicKey
-		default:
-			return inconsistentMessage("nonce %q has an invalid result type", proof.nonce)
-		}
-		requestMessage := protocol.CanonicalRequest(
-			"POST",
-			path,
-			protocol.Version,
-			registryScope,
-			proof.signer,
-			proof.requestTimestamp,
-			proof.nonce,
-			proof.idempotencyKey,
-			proof.payloadHash,
-		)
-		expectedRequestHash := protocol.Digest(requestMessage)
-		if proof.requestHash != expectedRequestHash ||
-			!ed25519.Verify(publicKey, requestMessage, proof.requestSignature) {
-			return inconsistentMessage("nonce %q signed request proof verification failed", proof.nonce)
-		}
-		nonces[proof.signer+"\x00"+proof.nonce] = proof.requestHash
-		seenIdempotency[idempotencyKey] = true
-	}
-	for key, record := range idempotencyRecords {
-		if !seenIdempotency[key] {
-			return inconsistentMessage("idempotency record %q has no accepted nonce proof", record.idempotencyKey)
-		}
-	}
-
-	for _, deployment := range deployments {
-		record := deployment.record
-		expectedHash := protocol.Digest(protocol.CanonicalRequest(
-			"POST",
-			protocol.RegistrationPath,
-			protocol.Version,
-			registryScope,
-			record.PublicKeyFingerprint,
-			record.RegistrationTimestamp,
-			record.RegistrationNonce,
-			record.RegistrationIdempotencyKey,
-			record.PayloadHash,
-		))
-		if nonces[record.PublicKeyFingerprint+"\x00"+record.RegistrationNonce] != expectedHash {
-			return inconsistentMessage("deployment %s is missing its initial nonce proof", record.DeploymentID)
-		}
-	}
-	for _, batch := range batches {
-		record := batch.record
-		expectedHash := protocol.Digest(protocol.CanonicalRequest(
-			"POST",
-			protocol.BatchPath,
-			protocol.Version,
-			registryScope,
-			record.DeploymentID,
-			batch.requestTimestamp,
-			batch.requestNonce,
-			record.IdempotencyKey,
-			record.PayloadHash,
-		))
-		if nonces[record.DeploymentID+"\x00"+batch.requestNonce] != expectedHash {
-			return inconsistentMessage("batch %s is missing its initial nonce proof", record.BatchID)
-		}
-	}
-	for _, batch := range revenueBatches {
-		record := batch.record
-		expectedHash := protocol.Digest(protocol.CanonicalRequest(
-			"POST",
-			protocol.RevenueBatchPath,
-			protocol.Version,
-			registryScope,
-			record.DeploymentID,
-			batch.requestTimestamp,
-			batch.requestNonce,
-			record.IdempotencyKey,
-			record.PayloadHash,
-		))
-		if nonces[record.DeploymentID+"\x00"+batch.requestNonce] != expectedHash {
-			return inconsistentMessage(
-				"revenue batch %s is missing its initial nonce proof",
-				record.BatchID,
-			)
+		if !r.initialSatisfied {
+			return inconsistentMessage("%s %s is missing its initial nonce proof", r.resultType, r.resultID)
 		}
 	}
 	return nil
@@ -845,9 +712,6 @@ func validHexID(value, prefix string, hexLength int) bool {
 }
 
 func inconsistent(operation string, cause error) error {
-	if cause == nil {
-		return fmt.Errorf("%w: %s", store.ErrInconsistentState, operation)
-	}
 	return fmt.Errorf("%w: %s: %v", store.ErrInconsistentState, operation, cause)
 }
 

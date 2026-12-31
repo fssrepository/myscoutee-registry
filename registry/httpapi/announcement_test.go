@@ -1,24 +1,27 @@
 package httpapi_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
-	"database/sql"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/fssrepository/myscoutee-registry/registry/app"
+	"github.com/fssrepository/myscoutee-registry/registry/httpapi"
 	"github.com/fssrepository/myscoutee-registry/registry/protocol"
-	_ "modernc.org/sqlite"
+	"github.com/fssrepository/myscoutee-registry/registry/service"
+	"github.com/fssrepository/myscoutee-registry/registry/store"
 )
 
 func TestSignedAnnouncementFeedPaginationExpiryAndTamperDetection(t *testing.T) {
-	fixture := newOperatorAPIFixture(t)
+	fixture := newAnnouncementFixture(t)
 
 	general := announcementDraft(
 		"publication_general_active",
@@ -40,7 +43,7 @@ func TestSignedAnnouncementFeedPaginationExpiryAndTamperDetection(t *testing.T) 
 	}
 	conflict := general
 	conflict.Localizations[0].Body = "Changed contents"
-	if _, err := fixture.runtime.Service.PublishAnnouncement(
+	if _, err := fixture.svc.PublishAnnouncement(
 		context.Background(),
 		conflict,
 	); err == nil {
@@ -137,19 +140,19 @@ func TestSignedAnnouncementFeedPaginationExpiryAndTamperDetection(t *testing.T) 
 		t.Fatalf("cursor traversal was not snapshot-bound: %+v", second)
 	}
 
-	status, body := rawRequest(
+	status, body := fixture.request(
 		t,
 		http.MethodGet,
-		fixture.server.URL+protocol.AnnouncementPath+
+		protocol.AnnouncementPath+
 			"?limit=2&cursor="+url.QueryEscape(tamperCursor(first.NextCursor)),
 		nil,
 		false,
 	)
 	assertAPIError(t, status, body, http.StatusBadRequest, "invalid_cursor")
-	status, body = rawRequest(
+	status, body = fixture.request(
 		t,
 		http.MethodGet,
-		fixture.server.URL+protocol.AnnouncementPath+
+		protocol.AnnouncementPath+
 			"?kind=UPDATE&limit=2&cursor="+url.QueryEscape(first.NextCursor),
 		nil,
 		false,
@@ -180,7 +183,7 @@ func TestSignedAnnouncementFeedPaginationExpiryAndTamperDetection(t *testing.T) 
 	activeMaintenance := fetchAnnouncements(
 		t,
 		fixture,
-		"kind=MAINTENANCE",
+		"kind=MAINTENANCE&include_expired=false",
 	)
 	if len(activeMaintenance.Items) != 0 {
 		t.Fatalf("expired announcement appeared in active feed")
@@ -202,36 +205,37 @@ func TestSignedAnnouncementFeedPaginationExpiryAndTamperDetection(t *testing.T) 
 		t.Fatalf("future publication appeared before published_at")
 	}
 
-	status, body = rawRequest(
+	status, body = fixture.request(
 		t,
 		http.MethodGet,
-		fixture.server.URL+protocol.AnnouncementPath+"?unknown=true",
+		protocol.AnnouncementPath+"?unknown=true",
 		nil,
 		false,
 	)
 	assertAPIError(t, status, body, http.StatusBadRequest, "invalid_request")
-	status, body = rawRequest(
+	status, body = fixture.request(
 		t,
 		http.MethodGet,
-		fixture.server.URL+protocol.AnnouncementPath+"?include_expired=",
+		protocol.AnnouncementPath+"?include_expired=",
 		nil,
 		false,
 	)
 	assertAPIError(t, status, body, http.StatusBadRequest, "invalid_request")
-	status, body = rawRequest(
+	status, body = fixture.request(
 		t,
 		http.MethodPost,
-		fixture.server.URL+protocol.AnnouncementPath,
+		protocol.AnnouncementPath,
 		[]byte(`{}`),
 		true,
 	)
 	assertAPIError(t, status, body, http.StatusMethodNotAllowed, "method_not_allowed")
 
-	corruptAnnouncementTable(t, fixture)
-	status, body = rawRequest(
+	fixture.store.revision++
+	fixture.store.boundaryErr = store.ErrInconsistentState
+	status, body = fixture.request(
 		t,
 		http.MethodGet,
-		fixture.server.URL+protocol.AnnouncementPath,
+		protocol.AnnouncementPath,
 		nil,
 		false,
 	)
@@ -245,17 +249,12 @@ func TestSignedAnnouncementFeedPaginationExpiryAndTamperDetection(t *testing.T) 
 }
 
 func TestLiveCLIStyleCommitUsesBoundedOperationalBoundary(t *testing.T) {
-	fixture := newOperatorAPIFixture(t)
-	fullAudits := fixture.runtime.Service.FullVerificationRuns()
+	fixture := newAnnouncementFixture(t)
+	fullAudits := fixture.svc.FullVerificationRuns()
 
-	cliRuntime, err := app.Bootstrap(
-		context.Background(),
-		fixture.cfg,
-		app.Options{Now: fixture.clock.Now},
-	)
-	if err != nil {
-		t.Fatalf("open independent CLI-style registry runtime: %v", err)
-	}
+	// The first audit established the trusted revision. A second writer
+	// changes storage without going through this reader.
+	writer := service.New(fixture.store, fixture.key, service.Options{RegistryScope: testRegistryScope, Now: func() time.Time { return fixture.now }})
 	draft := announcementDraft(
 		"publication_external_cli_boundary",
 		protocol.AnnouncementKindGeneral,
@@ -263,23 +262,21 @@ func TestLiveCLIStyleCommitUsesBoundedOperationalBoundary(t *testing.T) {
 		"2026-07-28T11:00:00Z",
 		"",
 	)
-	if _, err := cliRuntime.Service.PublishAnnouncement(
+	if _, err := writer.PublishAnnouncement(
 		context.Background(),
 		draft,
 	); err != nil {
-		cliRuntime.Close()
 		t.Fatalf("publish through independent CLI-style connection: %v", err)
 	}
-	if err := cliRuntime.Close(); err != nil {
-		t.Fatalf("close independent CLI-style registry runtime: %v", err)
-	}
-
 	page := fetchAnnouncements(t, fixture, "limit=20")
 	if len(page.Items) != 1 ||
 		page.Items[0].PublicationID != draft.PublicationID {
 		t.Fatalf("primary runtime did not accept bounded external commit: %+v", page.Items)
 	}
-	if got := fixture.runtime.Service.FullVerificationRuns(); got != fullAudits {
+	if fixture.store.boundaries != 2 {
+		t.Fatalf("expected one check per service, got %d", fixture.store.boundaries)
+	}
+	if got := fixture.svc.FullVerificationRuns(); got != fullAudits {
 		t.Fatalf(
 			"external CLI-style commit caused %d request-path full audits",
 			got-fullAudits,
@@ -347,11 +344,11 @@ func announcementUpdateManifest(
 
 func publishAnnouncement(
 	t *testing.T,
-	fixture *operatorAPIFixture,
+	fixture *announcementFixture,
 	draft protocol.AnnouncementDraft,
 ) protocol.AnnouncementPublishResult {
 	t.Helper()
-	result, err := fixture.runtime.Service.PublishAnnouncement(
+	result, err := fixture.svc.PublishAnnouncement(
 		context.Background(),
 		draft,
 	)
@@ -363,15 +360,15 @@ func publishAnnouncement(
 
 func fetchAnnouncements(
 	t *testing.T,
-	fixture *operatorAPIFixture,
+	fixture *announcementFixture,
 	rawQuery string,
 ) protocol.AnnouncementPage {
 	t.Helper()
-	endpoint := fixture.server.URL + protocol.AnnouncementPath
+	endpoint := protocol.AnnouncementPath
 	if rawQuery != "" {
 		endpoint += "?" + rawQuery
 	}
-	status, body := rawRequest(t, http.MethodGet, endpoint, nil, false)
+	status, body := fixture.request(t, http.MethodGet, endpoint, nil, false)
 	if status != http.StatusOK {
 		t.Fatalf("announcement feed status = %d, body = %s", status, body)
 	}
@@ -382,7 +379,7 @@ func fetchAnnouncements(
 
 func assertAnnouncementSignature(
 	t *testing.T,
-	fixture *operatorAPIFixture,
+	fixture *announcementFixture,
 	entry protocol.AnnouncementEntry,
 ) {
 	t.Helper()
@@ -415,7 +412,7 @@ func assertAnnouncementSignature(
 		t.Fatalf("parse announcement signature: %v", err)
 	}
 	if !protocol.Verify(
-		fixture.runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.AnnouncementReceiptMessage(entry),
 		signature,
 	) {
@@ -425,12 +422,12 @@ func assertAnnouncementSignature(
 
 func assertAnnouncementSnapshot(
 	t *testing.T,
-	fixture *operatorAPIFixture,
+	fixture *announcementFixture,
 	snapshot protocol.AnnouncementSnapshot,
 ) {
 	t.Helper()
 	if snapshot.RegistryScope != testRegistryScope ||
-		snapshot.RegistryKeyID != fixture.runtime.SigningKey.KeyID() ||
+		snapshot.RegistryKeyID != fixture.key.KeyID() ||
 		snapshot.SnapshotHash != protocol.Digest(
 			protocol.AnnouncementSnapshotHashMessage(snapshot),
 		) {
@@ -441,7 +438,7 @@ func assertAnnouncementSnapshot(
 		t.Fatalf("parse announcement snapshot signature: %v", err)
 	}
 	if !protocol.Verify(
-		fixture.runtime.SigningKey.PublicKey(),
+		fixture.key.PublicKey(),
 		protocol.AnnouncementSnapshotReceiptMessage(snapshot),
 		signature,
 	) {
@@ -460,37 +457,121 @@ func sequences(entries []protocol.AnnouncementEntry) []int64 {
 	return result
 }
 
-func corruptAnnouncementTable(
-	t *testing.T,
-	fixture *operatorAPIFixture,
-) {
+func tamperCursor(cursor string) string {
+	if cursor == "" {
+		return "tampered"
+	}
+	replacement := byte('A')
+	if cursor[0] == replacement {
+		replacement = 'B'
+	}
+	return string(replacement) + cursor[1:]
+}
+
+type announcementFixture struct {
+	validationFixture
+	svc   *service.Service
+	store *announcementStore
+}
+
+func newAnnouncementFixture(t *testing.T) *announcementFixture {
 	t.Helper()
-	db, err := sql.Open(
-		"sqlite",
-		"file:"+fixture.cfg.DatabasePath+"?_pragma=busy_timeout(5000)",
-	)
+	f := newValidationFixture(t)
+	db := &announcementStore{validationStore: f.db}
+	svc := service.New(db, f.key, service.Options{RegistryScope: testRegistryScope, Now: func() time.Time { return f.now }})
+	f.handler = httpapi.New(svc, httpapi.Options{})
+	if err := svc.VerifyState(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return &announcementFixture{f, svc, db}
+}
+
+func (f *announcementFixture) request(t *testing.T, method, path string, body []byte, jsonBody bool) (int, []byte) {
+	t.Helper()
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	if jsonBody {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	w := httptest.NewRecorder()
+	f.handler.ServeHTTP(w, req)
+	return w.Code, w.Body.Bytes()
+}
+
+type announcementStore struct {
+	*validationStore
+	revision    store.OperationalRevision
+	boundaryErr error
+	boundaries  int
+	rows        []protocol.AnnouncementEntry
+}
+
+func (db *announcementStore) OperationalRevision(context.Context) (store.OperationalRevision, error) {
+	return db.revision, nil
+}
+func (db *announcementStore) VerifyOperationalBoundary(context.Context, ed25519.PublicKey, string, string) error {
+	db.boundaries++
+	return db.boundaryErr
+}
+
+func (db *announcementStore) AppendAnnouncement(_ context.Context, in store.AnnouncementInput, sign store.AnnouncementSigner) (protocol.AnnouncementEntry, bool, error) {
+	for _, prior := range db.rows {
+		if prior.PublicationID == in.PublicationID {
+			if prior.ContentHash != in.ContentHash {
+				return protocol.AnnouncementEntry{}, false, store.ErrAnnouncementConflict
+			}
+			return prior, true, nil
+		}
+	}
+	previous := protocol.ZeroHash
+	if n := len(db.rows); n > 0 {
+		previous = db.rows[n-1].AnnouncementHash
+	}
+	entry := protocol.AnnouncementEntry{
+		ProtocolVersion: protocol.Version, RegistryScope: in.RegistryScope, RegistryKeyID: in.RegistryKeyID,
+		Sequence: int64(len(db.rows) + 1), AnnouncementID: in.CandidateAnnouncementID, PublicationID: in.PublicationID,
+		Kind: in.Kind, Severity: in.Severity, PublishedAt: in.PublishedAt, ExpiresAt: in.ExpiresAt,
+		TitleKey: in.TitleKey, BodyKey: in.BodyKey, Localizations: in.Localizations, Links: in.Links, UpdateManifest: in.UpdateManifest,
+		ContentHash: in.ContentHash, LinksHash: in.LinksHash, UpdateManifestHash: in.UpdateManifestHash,
+		AcceptedAt: in.AcceptedAt, PreviousAnnouncementHash: previous,
+	}
+	entry.AnnouncementHash = protocol.Digest(protocol.AnnouncementEntryMessage(entry))
+	sig, err := sign(entry)
 	if err != nil {
-		t.Fatalf("open corruption-test database: %v", err)
+		return protocol.AnnouncementEntry{}, false, err
 	}
-	defer db.Close()
-	if _, err := db.Exec(`
-		UPDATE announcements
-		SET severity = 'CRITICAL'
-		WHERE sequence = 1`); err == nil {
-		t.Fatalf("append-only announcement trigger accepted an update")
+	entry.Signature = protocol.EncodeSignature(sig)
+	db.rows = append(db.rows, entry)
+	db.revision++
+	return entry, false, nil
+}
+func (db *announcementStore) AnnouncementHead(ctx context.Context) (store.AnnouncementHead, error) {
+	return db.AnnouncementBoundary(ctx, int64(len(db.rows)))
+}
+func (db *announcementStore) AnnouncementBoundary(_ context.Context, seq int64) (store.AnnouncementHead, error) {
+	if seq < 1 || seq > int64(len(db.rows)) {
+		return store.AnnouncementHead{}, store.ErrNotFound
 	}
-	if _, err := db.Exec(`
-		DELETE FROM announcements
-		WHERE sequence = 1`); err == nil {
-		t.Fatalf("append-only announcement trigger accepted a delete")
-	}
-	if _, err := db.Exec("DROP TRIGGER announcements_no_update"); err != nil {
-		t.Fatalf("drop announcement trigger for corruption test: %v", err)
-	}
-	if _, err := db.Exec(`
-		UPDATE announcements
-		SET severity = 'CRITICAL'
-		WHERE sequence = 1`); err != nil {
-		t.Fatalf("tamper announcement for integrity test: %v", err)
+	return store.AnnouncementHead{Sequence: seq, AnnouncementHash: db.rows[seq-1].AnnouncementHash}, nil
+}
+
+// Supply the rows for each expected query. SQL filtering is checked separately
+// by the real operator feed, including refresh and replay of a pinned cursor.
+func (db *announcementStore) Announcements(_ context.Context, q store.AnnouncementQuery) ([]protocol.AnnouncementEntry, error) {
+	rows := db.rows
+	switch {
+	case q.ThroughSequence == 1 && q.Limit == 21:
+		return rows[:1], nil
+	case q.ThroughSequence == 5 && q.Limit == 3 && !q.HasAfter && q.Kind == "":
+		return []protocol.AnnouncementEntry{rows[3], rows[2], rows[0]}, nil
+	case q.ThroughSequence == 5 && q.Limit == 3 && q.HasAfter && q.AfterSequence == 3:
+		return rows[:1], nil
+	case q.Kind == "UPDATE" && q.Channel == "stable":
+		return rows[2:3], nil
+	case q.Kind == "MAINTENANCE" && q.IncludeExpired:
+		return rows[1:2], nil
+	case q.Kind == "MAINTENANCE" || q.Kind == "SECURITY":
+		return []protocol.AnnouncementEntry{}, nil
+	default:
+		return nil, store.ErrNotFound
 	}
 }

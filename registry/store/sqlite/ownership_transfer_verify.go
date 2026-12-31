@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"database/sql"
 	"errors"
-	"reflect"
 	"sort"
 	"time"
 
@@ -19,6 +18,9 @@ func (sqliteStore *Store) VerifyOwnershipTransfers(
 	registryKeyID string,
 	registryScope string,
 ) error {
+	if len(registryPublicKey) != ed25519.PublicKeySize {
+		return inconsistentMessage("ownership transfer verification has an invalid registry public key")
+	}
 	records, err := sqliteStore.verifiedOwnershipTransferRecords(
 		ctx,
 		registryKeyID,
@@ -37,10 +39,7 @@ func (sqliteStore *Store) VerifyOwnershipTransfers(
 	if err != nil {
 		return err
 	}
-	if err := sqliteStore.verifyOwnershipTransferStateRows(
-		ctx,
-		states,
-	); err != nil {
+	if err := verifyEventStates(ctx, sqliteStore.db, "ownership transfer", ownershipTransferStateSelect, scanOwnershipTransferState, states); err != nil {
 		return err
 	}
 	if err := sqliteStore.verifyOwnershipTransferMemberships(
@@ -59,28 +58,9 @@ func (sqliteStore *Store) verifiedOwnershipTransferRecords(
 	registryKeyID string,
 	registryScope string,
 ) (map[string]store.OwnershipTransferRecord, error) {
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		ownershipTransferRecordSelect+" ORDER BY transfer_id",
-	)
+	baseRecords, err := readAuditRows(ctx, sqliteStore.db, "ownership transfer records", ownershipTransferRecordSelect+" ORDER BY transfer_id", scanOwnershipTransferRecord)
 	if err != nil {
-		return nil, inconsistent("read ownership transfer records", err)
-	}
-	baseRecords := make([]store.OwnershipTransferRecord, 0)
-	for rows.Next() {
-		record, err := scanOwnershipTransferRecord(rows)
-		if err != nil {
-			rows.Close()
-			return nil, inconsistent("scan ownership transfer record", err)
-		}
-		baseRecords = append(baseRecords, record)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, inconsistent("iterate ownership transfer records", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, inconsistent("close ownership transfer records", err)
+		return nil, err
 	}
 	records := make(map[string]store.OwnershipTransferRecord)
 	for _, record := range baseRecords {
@@ -211,7 +191,7 @@ func (sqliteStore *Store) verifiedOwnershipTransferRecords(
 
 func ownershipTransferTargetEligibleAt(
 	ctx context.Context,
-	queryer ownershipTransferQueryer,
+	queryer sqlQueryer,
 	groupID string,
 	acceptedAt string,
 ) (bool, error) {
@@ -306,7 +286,7 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 ) (
 	map[int64]store.OwnershipTransferEvent,
 	map[string]store.OwnershipTransferEvent,
-	map[int64]ownershipTransferState,
+	[]ownershipTransferState,
 	error,
 ) {
 	rows, err := sqliteStore.db.QueryContext(
@@ -320,8 +300,7 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 	defer rows.Close()
 	events := make(map[int64]store.OwnershipTransferEvent)
 	latest := make(map[string]store.OwnershipTransferEvent)
-	states := make(map[int64]ownershipTransferState)
-	seenPrepare := make(map[string]bool)
+	states := make([]ownershipTransferState, 0, len(records))
 	seenIdempotency := make(map[string]bool)
 	expectedIndex := int64(1)
 	previousHash := protocol.OwnershipTransferZeroHash
@@ -337,8 +316,8 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 			time.RFC3339Nano,
 			event.AcceptedAt,
 		)
-		effectiveDate, effectiveErr := time.Parse(
-			"2006-01-02",
+		_, effectiveErr := time.Parse(
+			time.DateOnly,
 			event.EffectiveDate,
 		)
 		if event.EventIndex != expectedIndex ||
@@ -353,7 +332,6 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 			!protocol.IsDigest(event.EventHash) ||
 			acceptedErr != nil ||
 			effectiveErr != nil ||
-			event.EffectiveDate != effectiveDate.Format("2006-01-02") ||
 			event.EffectiveDate <
 				record.PreparedAt[:len("2006-01-02")] ||
 			(expectedIndex > 1 &&
@@ -367,8 +345,6 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 		prior, hasPrior := latest[event.TransferID]
 		if event.Action == protocol.OwnershipTransferActionPrepare {
 			if hasPrior ||
-				seenPrepare[event.TransferID] ||
-				event.EventIndex == 0 ||
 				event.ResultingStatus !=
 					protocol.OwnershipTransferStatusPrepared ||
 				event.ActorRole !=
@@ -382,7 +358,6 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 					event.TransferID,
 				)
 			}
-			seenPrepare[event.TransferID] = true
 		} else {
 			if !hasPrior ||
 				event.ActorRole != protocol.OwnershipTransferActorManager ||
@@ -439,8 +414,7 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 		}
 		events[event.EventIndex] = event
 		latest[event.TransferID] = event
-		states[event.EventIndex] =
-			ownershipTransferStateFromEvent(record, event)
+		states = append(states, ownershipTransferStateFromEvent(record, event))
 		seenIdempotency[event.IdempotencyKey] = true
 		expectedIndex++
 		previousHash = event.EventHash
@@ -450,54 +424,14 @@ func (sqliteStore *Store) verifiedOwnershipTransferEvents(
 		return nil, nil, nil,
 			inconsistent("iterate ownership transfer event chain", err)
 	}
-	if len(seenPrepare) != len(records) {
+	if len(latest) != len(records) {
 		return nil, nil, nil, inconsistentMessage(
 			"ownership transfer record count is %d, prepare count is %d",
 			len(records),
-			len(seenPrepare),
+			len(latest),
 		)
 	}
 	return events, latest, states, nil
-}
-
-func (sqliteStore *Store) verifyOwnershipTransferStateRows(
-	ctx context.Context,
-	expected map[int64]ownershipTransferState,
-) error {
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		ownershipTransferStateSelect+" ORDER BY event_index",
-	)
-	if err != nil {
-		return inconsistent("read ownership transfer query rows", err)
-	}
-	defer rows.Close()
-	count := 0
-	for rows.Next() {
-		actual, err := scanOwnershipTransferState(rows)
-		if err != nil {
-			return inconsistent("scan ownership transfer query row", err)
-		}
-		want, exists := expected[actual.EventIndex]
-		if !exists || !reflect.DeepEqual(actual, want) {
-			return inconsistentMessage(
-				"ownership transfer query row %d does not match its event",
-				actual.EventIndex,
-			)
-		}
-		count++
-	}
-	if err := rows.Err(); err != nil {
-		return inconsistent("iterate ownership transfer query rows", err)
-	}
-	if count != len(expected) {
-		return inconsistentMessage(
-			"ownership transfer query row count is %d, expected %d",
-			count,
-			len(expected),
-		)
-	}
-	return nil
 }
 
 func (sqliteStore *Store) verifyOwnershipTransferMemberships(
@@ -506,28 +440,9 @@ func (sqliteStore *Store) verifyOwnershipTransferMemberships(
 	events map[int64]store.OwnershipTransferEvent,
 	latest map[string]store.OwnershipTransferEvent,
 ) error {
-	rows, err := sqliteStore.db.QueryContext(
-		ctx,
-		ownershipTransferMembershipSelect+" ORDER BY completion_event_index",
-	)
+	memberships, err := readAuditRows(ctx, sqliteStore.db, "ownership transfer memberships", ownershipTransferMembershipSelect+" ORDER BY completion_event_index", scanOwnershipTransferMembership)
 	if err != nil {
-		return inconsistent("read ownership transfer memberships", err)
-	}
-	memberships := make([]store.OwnershipTransferMembership, 0)
-	for rows.Next() {
-		membership, err := scanOwnershipTransferMembership(rows)
-		if err != nil {
-			rows.Close()
-			return inconsistent("scan ownership transfer membership", err)
-		}
-		memberships = append(memberships, membership)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return inconsistent("iterate ownership transfer memberships", err)
-	}
-	if err := rows.Close(); err != nil {
-		return inconsistent("close ownership transfer memberships", err)
+		return err
 	}
 	seen := make(map[string]bool)
 	for _, membership := range memberships {
@@ -558,36 +473,14 @@ func (sqliteStore *Store) verifyOwnershipTransferMemberships(
 				membership.TransferID,
 			)
 		}
-		var auditHash string
-		var expectedAuditIndex int64
-		if err := sqliteStore.db.QueryRowContext(ctx, `
-			SELECT COALESCE(MAX(audit_index), 0)
-			FROM operator_audit_events
-			WHERE accepted_at < ?`,
-			membership.CompletedAt,
-		).Scan(&expectedAuditIndex); err != nil {
-			return inconsistent(
-				"read ownership transfer membership audit head",
-				err,
-			)
+		expectedAuditIndex, auditHash, err := operatorAuditBoundaryBefore(ctx, sqliteStore.db, membership.CompletedAt)
+		if err != nil {
+			return inconsistent("read ownership transfer membership audit head", err)
 		}
 		if membership.ThroughAuditIndex != expectedAuditIndex {
 			return inconsistentMessage(
 				"ownership transfer membership %s is not pinned to the completion audit head",
 				membership.TransferID,
-			)
-		}
-		if membership.ThroughAuditIndex == 0 {
-			auditHash = protocol.OperatorAuditZeroHash
-		} else if err := sqliteStore.db.QueryRowContext(ctx, `
-			SELECT audit_hash
-			FROM operator_audit_events
-			WHERE audit_index = ?`,
-			membership.ThroughAuditIndex,
-		).Scan(&auditHash); err != nil {
-			return inconsistent(
-				"read ownership transfer membership audit boundary",
-				err,
 			)
 		}
 		if membership.AuditHeadHash != auditHash {
@@ -609,11 +502,9 @@ func (sqliteStore *Store) verifyOwnershipTransferMemberships(
 		}
 		seen[membership.TransferID] = true
 	}
-	completed := 0
 	for transferID, event := range latest {
 		if event.ResultingStatus ==
 			protocol.OwnershipTransferStatusCompleted {
-			completed++
 			if !seen[transferID] {
 				return inconsistentMessage(
 					"completed ownership transfer %s has no membership boundary",
@@ -626,13 +517,6 @@ func (sqliteStore *Store) verifyOwnershipTransferMemberships(
 				transferID,
 			)
 		}
-	}
-	if len(seen) != completed {
-		return inconsistentMessage(
-			"ownership transfer membership count is %d, expected %d",
-			len(seen),
-			completed,
-		)
 	}
 	return nil
 }

@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"database/sql/driver"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,242 +18,177 @@ const (
 )
 
 func TestAcceptInstallationBatchWritesLedgerWeightRowInSameTransaction(t *testing.T) {
+	in := ledgerIntegrityBatchInput("committed")
+	weight := writeSQL("INSERT INTO ledger_weight_rows")
+	weight.check = func(t *testing.T, args []driver.NamedValue) {
+		want := []driver.Value{int64(1), in.DeploymentID, in.Period, int64(in.Revision), in.RulesetVersion, int64(0), int64(0), in.AcceptedAt, installationLedgerEntry(in).EntryHash}
+		if len(args) != len(want) {
+			t.Fatal(args)
+		}
+		for i, v := range want {
+			if args[i].Value != v {
+				t.Fatalf("weight column %d: got %v, want %v", i, args[i].Value, v)
+			}
+		}
+	}
+	steps := []sqlStep{{match: "BEGIN"}, readSQL(nonceLookup), readSQL(idempotencyLookup), readSQL(identityLookup, "2026-07-27T00:00:00Z"),
+		readSQL(finalizedLookup), readSQL(ledgerLookup), writeSQL("INSERT INTO ledger_entries"), weight, writeSQL("INSERT INTO mau_batches"),
+		writeSQL("INSERT INTO used_nonces"), writeSQL("INSERT INTO idempotency_records"), {match: "COMMIT"}}
+	call := func(t *testing.T, s *Store) error {
+		record, dup, err := s.AcceptInstallationBatch(t.Context(), in, func(entry protocol.LedgerEntry, day string) ([]byte, error) {
+			if entry != installationLedgerEntry(in) || day != in.CheckpointDate {
+				t.Fatal(entry, day)
+			}
+			return []byte("receipt"), nil
+		})
+		if dup || (err == nil && record.LedgerEntry != installationLedgerEntry(in)) || (err != nil && record.BatchID != "") {
+			t.Fatal(record, dup, err)
+		}
+		return err
+	}
 	t.Run("matching row is committed with ledger entry", func(t *testing.T) {
-		registryStore := newLedgerIntegrityStore(t)
-		input := ledgerIntegrityBatchInput("committed")
-
-		record, duplicate, err := registryStore.AcceptInstallationBatch(
-			context.Background(),
-			input,
-			func(protocol.LedgerEntry, string) ([]byte, error) {
-				return make([]byte, 64), nil
-			},
-		)
-		if err != nil {
-			t.Fatalf("accept installation batch: %v", err)
-		}
-		if duplicate {
-			t.Fatalf("new installation batch reported as duplicate")
-		}
-
-		var (
-			ledgerIndex       int64
-			deploymentID      string
-			period            string
-			rulesetVersion    string
-			qualifiedMAUCount int64
-			weightNumerator   int64
-			weightDenominator int64
-			acceptedAt        string
-			sourceEntryHash   string
-		)
-		if err := registryStore.db.QueryRow(`
-			SELECT
-				ledger_index,
-				deployment_id,
-				period,
-				ruleset_version,
-				qualified_mau_count,
-				weight_numerator,
-				weight_denominator,
-				accepted_at,
-				source_entry_hash
-			FROM ledger_weight_rows
-			WHERE ledger_index = ?`,
-			record.LedgerEntry.LedgerIndex,
-		).Scan(
-			&ledgerIndex,
-			&deploymentID,
-			&period,
-			&rulesetVersion,
-			&qualifiedMAUCount,
-			&weightNumerator,
-			&weightDenominator,
-			&acceptedAt,
-			&sourceEntryHash,
-		); err != nil {
-			t.Fatalf("read ledger weight row: %v", err)
-		}
-
-		entry := record.LedgerEntry
-		if ledgerIndex != entry.LedgerIndex ||
-			deploymentID != entry.DeploymentID ||
-			period != entry.Period ||
-			rulesetVersion != entry.RulesetVersion ||
-			qualifiedMAUCount != entry.QualifiedMAUCount ||
-			weightNumerator != entry.QualifiedMAUCount ||
-			weightDenominator != 1 ||
-			acceptedAt != entry.AcceptedAt ||
-			sourceEntryHash != entry.EntryHash {
-			t.Fatalf("ledger weight row does not exactly mirror its ledger entry")
-		}
-		if err := registryStore.VerifyLedger(context.Background()); err != nil {
-			t.Fatalf("verify authoritative ledger: %v", err)
-		}
-		if err := registryStore.VerifyLedgerWeightRows(context.Background()); err != nil {
-			t.Fatalf("verify ledger weight rows: %v", err)
+		if err := call(t, scriptedStore(t, steps...)); err != nil {
+			t.Fatal(err)
 		}
 	})
-
 	t.Run("failed convenience-row insert rolls back ledger append", func(t *testing.T) {
-		registryStore := newLedgerIntegrityStore(t)
-		if _, err := registryStore.db.Exec(`
-			CREATE TRIGGER reject_test_ledger_weight_insert
-			BEFORE INSERT ON ledger_weight_rows BEGIN
-				SELECT RAISE(ABORT, 'test ledger weight insert failure');
-			END`); err != nil {
-			t.Fatalf("create failing test trigger: %v", err)
-		}
-
-		_, _, err := registryStore.AcceptInstallationBatch(
-			context.Background(),
-			ledgerIntegrityBatchInput("rolled_back"),
-			func(protocol.LedgerEntry, string) ([]byte, error) {
-				return make([]byte, 64), nil
-			},
-		)
-		if err == nil {
-			t.Fatalf("batch acceptance unexpectedly succeeded")
-		}
-
-		for _, query := range []string{
-			"SELECT COUNT(*) FROM ledger_entries",
-			"SELECT COUNT(*) FROM ledger_weight_rows",
-			"SELECT COUNT(*) FROM mau_batches",
-			"SELECT COUNT(*) FROM used_nonces WHERE result_type = 'batch'",
-			"SELECT COUNT(*) FROM idempotency_records WHERE result_type = 'batch'",
-		} {
-			var count int
-			if scanErr := registryStore.db.QueryRow(query).Scan(&count); scanErr != nil {
-				t.Fatalf("inspect rolled-back batch state: %v", scanErr)
-			}
-			if count != 0 {
-				t.Fatalf("%q count = %d after rollback, want 0", query, count)
-			}
-		}
+		checkTransactionFailures(t, steps, call)
 	})
 }
 
+func installationLedgerEntry(in store.BatchInput) protocol.LedgerEntry {
+	e := protocol.LedgerEntry{ProtocolVersion: protocol.Version, RegistryScope: in.RegistryScope, LedgerIndex: 1,
+		EntryType: protocol.InstallationEntryType, DeploymentID: in.DeploymentID, BatchID: in.CandidateBatchID, Kind: in.Kind,
+		Period: in.Period, RulesetVersion: in.RulesetVersion, QualifiedMAUCount: in.QualifiedMAUCount,
+		BatchHash: in.PayloadHash, PreviousEntryHash: protocol.ZeroHash, AcceptedAt: in.AcceptedAt}
+	e.EntryHash = protocol.Digest(protocol.LedgerEntryMessage(e))
+	return e
+}
+
+func ledgerEntryValues(e protocol.LedgerEntry) []driver.Value {
+	return []driver.Value{e.ProtocolVersion, e.RegistryScope, e.LedgerIndex, e.EntryType, e.DeploymentID, e.BatchID, e.Kind,
+		e.Period, e.RulesetVersion, e.QualifiedMAUCount, e.BatchHash, e.PreviousEntryHash, e.EntryHash, e.AcceptedAt}
+}
+
 func TestVerifyLedgerWeightRowsDetectsMissingExtraAndMismatchedRows(t *testing.T) {
-	t.Run("missing", func(t *testing.T) {
-		registryStore := newLedgerIntegrityStoreWithBatch(t)
-		if _, err := registryStore.db.Exec("DROP TRIGGER ledger_weight_rows_no_delete"); err != nil {
-			t.Fatalf("drop append-only delete trigger for corruption test: %v", err)
+	const weights = "LEFT JOIN ledger_weight_rows"
+	const extra = "FROM ledger_weight_rows w"
+	in := ledgerIntegrityBatchInput("audit")
+	e := installationLedgerEntry(in)
+	valid := []driver.Value{e.LedgerIndex, e.EntryType, e.DeploymentID, e.Period, e.RulesetVersion, e.QualifiedMAUCount, e.AcceptedAt, e.EntryHash,
+		e.LedgerIndex, e.DeploymentID, e.Period, in.Revision, e.RulesetVersion, e.QualifiedMAUCount, e.QualifiedMAUCount, 1, e.AcceptedAt, e.EntryHash, in.Revision}
+	// The ledger remains intact even when the derived weight table is corrupt.
+	check := func(t *testing.T, want string, steps ...sqlStep) {
+		t.Helper()
+		history := []sqlStep{readSQL(identityLookup, e.RegistryScope), readSQL("FROM ledger_entries", ledgerEntryValues(e)...)}
+		s := scriptedStore(t, append(history, steps...)...)
+		if err := s.VerifyLedger(t.Context()); err != nil {
+			t.Fatalf("authoritative ledger: %v", err)
 		}
-		if _, err := registryStore.db.Exec(
-			"DELETE FROM ledger_weight_rows WHERE ledger_index = 1",
-		); err != nil {
-			t.Fatalf("delete ledger weight row for corruption test: %v", err)
+		err := s.VerifyLedgerWeightRows(t.Context())
+		if want == "" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
 		}
-		assertLedgerWeightVerificationFails(t, registryStore, "no matching ledger weight row")
-	})
-
-	t.Run("extra", func(t *testing.T) {
-		registryStore := newLedgerIntegrityStoreWithBatch(t)
-		setForeignKeysForCorruptionTest(t, registryStore, false)
-		if _, err := registryStore.db.Exec(`
-			INSERT INTO ledger_weight_rows (
-				ledger_index,
-				deployment_id,
-				period,
-				ruleset_version,
-				qualified_mau_count,
-				weight_numerator,
-				weight_denominator,
-				accepted_at,
-				source_entry_hash
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			2,
-			ledgerIntegrityDeployment,
-			"2026-07",
-			protocol.InstallationTestRuleset,
-			0,
-			0,
-			1,
-			"2026-07-28T00:00:03Z",
-			"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-		); err != nil {
-			t.Fatalf("insert extra ledger weight row for corruption test: %v", err)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
 		}
-		setForeignKeysForCorruptionTest(t, registryStore, true)
-		assertLedgerWeightVerificationFails(t, registryStore, "no matching ledger entry")
-	})
-
-	mismatches := []struct {
-		name      string
-		statement string
-		argument  any
-		want      string
-	}{
-		{
-			name:      "ledger index",
-			statement: "UPDATE ledger_weight_rows SET ledger_index = ? WHERE ledger_index = 1",
-			argument:  int64(2),
-			want:      "no matching ledger weight row",
-		},
-		{
-			name:      "deployment ID",
-			statement: "UPDATE ledger_weight_rows SET deployment_id = ? WHERE ledger_index = 1",
-			argument:  "dep_corrupted",
-			want:      "mismatched deployment ID",
-		},
-		{
-			name:      "period",
-			statement: "UPDATE ledger_weight_rows SET period = ? WHERE ledger_index = 1",
-			argument:  "2026-08",
-			want:      "mismatched period",
-		},
-		{
-			name:      "ruleset version",
-			statement: "UPDATE ledger_weight_rows SET ruleset_version = ? WHERE ledger_index = 1",
-			argument:  "corrupted-ruleset",
-			want:      "mismatched ruleset version",
-		},
-		{
-			name:      "qualified MAU count",
-			statement: "UPDATE ledger_weight_rows SET qualified_mau_count = ? WHERE ledger_index = 1",
-			argument:  int64(1),
-			want:      "mismatched qualified MAU count",
-		},
-		{
-			name:      "weight numerator",
-			statement: "UPDATE ledger_weight_rows SET weight_numerator = ? WHERE ledger_index = 1",
-			argument:  int64(1),
-			want:      "mismatched weight numerator",
-		},
-		{
-			name:      "weight denominator",
-			statement: "UPDATE ledger_weight_rows SET weight_denominator = ? WHERE ledger_index = 1",
-			argument:  int64(2),
-			want:      "mismatched weight denominator",
-		},
-		{
-			name:      "accepted at",
-			statement: "UPDATE ledger_weight_rows SET accepted_at = ? WHERE ledger_index = 1",
-			argument:  "2026-07-28T00:00:04Z",
-			want:      "mismatched accepted_at",
-		},
-		{
-			name:      "source entry hash",
-			statement: "UPDATE ledger_weight_rows SET source_entry_hash = ? WHERE ledger_index = 1",
-			argument:  "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-			want:      "mismatched source entry hash",
-		},
 	}
-	for _, mismatch := range mismatches {
-		t.Run(mismatch.name, func(t *testing.T) {
-			registryStore := newLedgerIntegrityStoreWithBatch(t)
-			if _, err := registryStore.db.Exec("DROP TRIGGER ledger_weight_rows_no_update"); err != nil {
-				t.Fatalf("drop append-only update trigger for corruption test: %v", err)
+	check(t, "", readSQL(weights, valid...), readSQL(extra))
+	t.Run("missing", func(t *testing.T) {
+		row := slices.Clone(valid)
+		clear(row[8:18])
+		check(t, "no matching ledger weight row", readSQL(weights, row...))
+	})
+	t.Run("extra", func(t *testing.T) {
+		check(t, "no matching ledger entry", readSQL(weights, valid...), readSQL(extra, 2))
+	})
+	for _, tc := range []struct {
+		name   string
+		column int
+		bad    driver.Value
+		want   string
+	}{
+		{"ledger index", 8, 2, "has ledger index"},
+		{"deployment ID", 9, "dep_corrupted", "mismatched deployment ID"},
+		{"period", 10, "2026-08", "mismatched period"},
+		{"revision", 11, 9, "mismatched revision"},
+		{"ruleset version", 12, "corrupted-ruleset", "mismatched ruleset version"},
+		{"qualified MAU count", 13, 1, "mismatched qualified MAU count"},
+		{"weight numerator", 14, 1, "mismatched weight numerator"},
+		{"weight denominator", 15, 2, "mismatched weight denominator"},
+		{"accepted at", 16, issuedAt, "mismatched accepted_at"},
+		{"source entry hash", 17, protocol.ZeroHash, "mismatched source entry hash"},
+		{"batch revision", 18, 9, "mismatched revision"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := slices.Clone(valid)
+			row[tc.column] = tc.bad
+			check(t, tc.want, readSQL(weights, row...))
+			row[tc.column] = nil
+			want := tc.want
+			if tc.column == 8 {
+				want = "no matching ledger weight row"
 			}
-			setForeignKeysForCorruptionTest(t, registryStore, false)
-			if _, err := registryStore.db.Exec(mismatch.statement, mismatch.argument); err != nil {
-				t.Fatalf("corrupt ledger weight row: %v", err)
-			}
-			setForeignKeysForCorruptionTest(t, registryStore, true)
-			assertLedgerWeightVerificationFails(t, registryStore, mismatch.want)
+			check(t, want, readSQL(weights, row...))
 		})
 	}
+	for _, kind := range []string{protocol.RevenueEntryType, protocol.SettlementEntryType} {
+		row := slices.Clone(valid)
+		row[1] = kind
+		check(t, "unexpectedly has a weight row", readSQL(weights, row...))
+		clear(row[8:])
+		check(t, "", readSQL(weights, row...), readSQL(extra))
+	}
+	row := slices.Clone(valid)
+	row[1] = protocol.QualifiedMAUEntryType
+	check(t, "", readSQL(weights, row...), readSQL(extra))
+	row[1] = "unknown"
+	check(t, "unsupported type", readSQL(weights, row...))
+	check(t, "scan ledger weight row", readSQL(weights, nil))
+	check(t, "iterate ledger weight rows", sqlStep{match: weights, iterationErr: sqlFailure})
+	check(t, "find extra ledger weight rows", readSQL(weights, valid...), sqlStep{match: extra, err: sqlFailure})
+}
+
+func TestVerifyLedgerSequence(t *testing.T) {
+	const ledger = "FROM ledger_entries"
+	first := installationLedgerEntry(ledgerIntegrityBatchInput("first"))
+	scope := readSQL(identityLookup, first.RegistryScope)
+	check := func(want string, steps ...sqlStep) {
+		t.Helper()
+		err := scriptedStore(t, steps...).VerifyLedger(t.Context())
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("got %v, want %q", err, want)
+		}
+	}
+	check("identity is missing", readSQL(identityLookup))
+	check("read ledger chain", scope, sqlStep{match: ledger, err: sqlFailure})
+	check("iterate ledger chain", scope, sqlStep{match: ledger, iterationErr: sqlFailure})
+	check("scan ledger entry", scope, readSQL(ledger, nil))
+	for _, tc := range []struct {
+		i    int
+		v    driver.Value
+		want string
+	}{
+		{2, 2, "discontinuity"}, {1, "other", "registry scope"}, {11, "bad", "invalid previous hash"},
+		{13, "bad", "invalid UTC"}, {13, "2026-07-28T01:00:03+01:00", "invalid UTC"}, {12, "bad", "hash verification failed"},
+	} {
+		row := ledgerEntryValues(first)
+		row[tc.i] = tc.v
+		check(tc.want, scope, readSQL(ledger, row...))
+	}
+	next := first
+	next.LedgerIndex++
+	next.PreviousEntryHash = first.EntryHash
+	next.EntryHash = protocol.Digest(protocol.LedgerEntryMessage(next))
+	if err := scriptedStore(t, scope, sqlStep{match: ledger, rows: [][]driver.Value{ledgerEntryValues(first), ledgerEntryValues(next)}}).VerifyLedger(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	next.AcceptedAt = "2026-07-27T00:00:03Z"
+	next.EntryHash = protocol.Digest(protocol.LedgerEntryMessage(next))
+	check("non-monotonic", scope, sqlStep{match: ledger, rows: [][]driver.Value{ledgerEntryValues(first), ledgerEntryValues(next)}})
 }
 
 func newLedgerIntegrityStore(t *testing.T) *Store {
@@ -337,30 +274,5 @@ func ledgerIntegrityBatchInput(suffix string) store.BatchInput {
 		CommitmentHash:      "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 		AcceptedAt:          "2026-07-28T00:00:03Z",
 		CheckpointDate:      "2026-07-28",
-	}
-}
-
-func setForeignKeysForCorruptionTest(t *testing.T, registryStore *Store, enabled bool) {
-	t.Helper()
-	value := "OFF"
-	if enabled {
-		value = "ON"
-	}
-	if _, err := registryStore.db.Exec("PRAGMA foreign_keys = " + value); err != nil {
-		t.Fatalf("set foreign keys %s for corruption test: %v", value, err)
-	}
-}
-
-func assertLedgerWeightVerificationFails(t *testing.T, registryStore *Store, want string) {
-	t.Helper()
-	if err := registryStore.VerifyLedger(context.Background()); err != nil {
-		t.Fatalf("authoritative ledger was changed by query-row corruption: %v", err)
-	}
-	err := registryStore.VerifyLedgerWeightRows(context.Background())
-	if err == nil {
-		t.Fatalf("corrupted ledger weight rows unexpectedly verified")
-	}
-	if !strings.Contains(err.Error(), want) {
-		t.Fatalf("verification error = %q, want it to contain %q", err, want)
 	}
 }

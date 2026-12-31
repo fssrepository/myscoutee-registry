@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,7 +86,7 @@ func (sqliteStore *Store) AppendAnnouncement(
 	if err := ensureAcceptedAtAfterRegistryCreation(ctx, tx, input.AcceptedAt); err != nil {
 		return protocol.AnnouncementEntry{}, false, err
 	}
-	head, err := announcementHeadTx(ctx, tx)
+	head, err := announcementHead(ctx, tx)
 	if err != nil {
 		return protocol.AnnouncementEntry{}, false, err
 	}
@@ -108,8 +109,8 @@ func (sqliteStore *Store) AppendAnnouncement(
 		ExpiresAt:                input.ExpiresAt,
 		TitleKey:                 input.TitleKey,
 		BodyKey:                  input.BodyKey,
-		Localizations:            cloneLocalizations(input.Localizations),
-		Links:                    cloneAnnouncementLinks(input.Links),
+		Localizations:            append([]protocol.AnnouncementLocalization{}, input.Localizations...),
+		Links:                    append([]protocol.AnnouncementLink{}, input.Links...),
 		UpdateManifest:           cloneUpdateManifest(input.UpdateManifest),
 		ContentHash:              input.ContentHash,
 		LinksHash:                input.LinksHash,
@@ -129,31 +130,10 @@ func (sqliteStore *Store) AppendAnnouncement(
 		)
 	}
 
-	localizationsJSON, err := json.Marshal(entry.Localizations)
-	if err != nil {
-		return protocol.AnnouncementEntry{}, false, fmt.Errorf(
-			"encode announcement localizations: %w",
-			err,
-		)
-	}
-	linksJSON, err := json.Marshal(entry.Links)
-	if err != nil {
-		return protocol.AnnouncementEntry{}, false, fmt.Errorf(
-			"encode announcement links: %w",
-			err,
-		)
-	}
-	updateManifestJSON := ""
+	var updateManifestJSON any = ""
 	updateChannel := ""
 	if entry.UpdateManifest != nil {
-		encoded, err := json.Marshal(entry.UpdateManifest)
-		if err != nil {
-			return protocol.AnnouncementEntry{}, false, fmt.Errorf(
-				"encode update manifest: %w",
-				err,
-			)
-		}
-		updateManifestJSON = string(encoded)
+		updateManifestJSON = announcementJSON{entry.UpdateManifest}
 		updateChannel = entry.UpdateManifest.Channel
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -194,8 +174,8 @@ func (sqliteStore *Store) AppendAnnouncement(
 		entry.ExpiresAt,
 		entry.TitleKey,
 		entry.BodyKey,
-		string(localizationsJSON),
-		string(linksJSON),
+		announcementJSON{entry.Localizations},
+		announcementJSON{entry.Links},
 		updateManifestJSON,
 		updateChannel,
 		entry.ContentHash,
@@ -226,28 +206,7 @@ func (sqliteStore *Store) AppendAnnouncement(
 func (sqliteStore *Store) AnnouncementHead(
 	ctx context.Context,
 ) (store.AnnouncementHead, error) {
-	row := sqliteStore.db.QueryRowContext(ctx, `
-		SELECT sequence, announcement_hash, accepted_at
-		FROM announcements
-		ORDER BY sequence DESC
-		LIMIT 1`)
-	var head store.AnnouncementHead
-	if err := row.Scan(
-		&head.Sequence,
-		&head.AnnouncementHash,
-		&head.AcceptedAt,
-	); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return store.AnnouncementHead{
-				AnnouncementHash: protocol.AnnouncementZeroHash,
-			}, nil
-		}
-		return store.AnnouncementHead{}, fmt.Errorf(
-			"read announcement head: %w",
-			err,
-		)
-	}
-	return head, nil
+	return announcementHead(ctx, sqliteStore.db)
 }
 
 func (sqliteStore *Store) AnnouncementBoundary(
@@ -350,12 +309,12 @@ func announcementByPublicationIDTx(
 	return persisted, err
 }
 
-func announcementHeadTx(
+func announcementHead(
 	ctx context.Context,
-	tx *sql.Tx,
+	source queryRower,
 ) (store.AnnouncementHead, error) {
 	var head store.AnnouncementHead
-	err := tx.QueryRowContext(ctx, `
+	err := source.QueryRowContext(ctx, `
 		SELECT sequence, announcement_hash, accepted_at
 		FROM announcements
 		ORDER BY sequence DESC
@@ -378,12 +337,8 @@ func announcementHeadTx(
 	return head, nil
 }
 
-type announcementScanner interface {
-	Scan(...any) error
-}
-
 func scanPersistedAnnouncement(
-	scanner announcementScanner,
+	scanner rowScanner,
 ) (persistedAnnouncement, error) {
 	var persisted persistedAnnouncement
 	if err := scanner.Scan(
@@ -461,32 +416,23 @@ func decodeCanonicalJSON(value string, destination any) error {
 	} else if !errors.Is(err, io.EOF) {
 		return err
 	}
-	encoded, err := json.Marshal(destination)
+	encoded, err := (announcementJSON{destination}).Value()
 	if err != nil {
 		return err
 	}
-	if string(encoded) != value {
+	if encoded != value {
 		return errors.New("JSON is not in canonical stored form")
 	}
 	return nil
 }
 
-func cloneLocalizations(
-	values []protocol.AnnouncementLocalization,
-) []protocol.AnnouncementLocalization {
-	if len(values) == 0 {
-		return []protocol.AnnouncementLocalization{}
-	}
-	return append([]protocol.AnnouncementLocalization(nil), values...)
-}
+// Keep the same canonical text on writes and replay. database/sql reports
+// encoding failures as argument errors before the INSERT executes.
+type announcementJSON struct{ value any }
 
-func cloneAnnouncementLinks(
-	values []protocol.AnnouncementLink,
-) []protocol.AnnouncementLink {
-	if len(values) == 0 {
-		return []protocol.AnnouncementLink{}
-	}
-	return append([]protocol.AnnouncementLink(nil), values...)
+func (j announcementJSON) Value() (driver.Value, error) {
+	encoded, err := json.Marshal(j.value)
+	return string(encoded), err
 }
 
 func cloneUpdateManifest(
